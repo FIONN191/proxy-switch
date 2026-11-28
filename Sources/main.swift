@@ -117,6 +117,119 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+@MainActor
+private func makeSanitizedDemoEngine() -> SwitchEngine {
+    let demoApps = ProxyCatalog.installedApps().isEmpty
+        ? Array(ProxyCatalog.allApps.prefix(8))
+        : ProxyCatalog.installedApps()
+
+    let demoInput = EvaluationInput(
+        timestamp: Date(),
+        installedApps: demoApps,
+        runningGuiBundleIds: [
+            "com.locklayertech.astral-win": [1024],
+            "com.lester.Antify": [1098],
+        ],
+        processRecords: [
+            ProcessRecord(pid: 1025, comm: "astral-tun", fullCommand: "/usr/local/bin/astral-tun"),
+            ProcessRecord(pid: 312, comm: "clash-verge-service", fullCommand: "clash-verge-service"),
+            ProcessRecord(pid: 315, comm: "PangeaDaemon", fullCommand: "PangeaDaemon"),
+        ],
+        connectedVpnServices: [],
+        utunInterfaces: [UtunInterfaceInfo(name: "utun4", ipv4: "172.18.0.1", isUp: true)],
+        systemProxy: SystemProxyState(
+            httpEnabled: false,
+            httpsEnabled: false,
+            socksEnabled: false,
+            pacEnabled: false,
+            httpHost: "",
+            httpPort: 0,
+            socksHost: "",
+            socksPort: 0
+        ),
+        dnsServers: ["172.18.0.2"],
+        anthropicSockets: [],
+        protection: ProtectionLayerStatus(
+            pfAnchorInstalled: true,
+            clashVergeRejectCount: 10,
+            flClashRejectCount: 10
+        ),
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    )
+    let demoSnap = SnapshotEvaluator.evaluate(input: demoInput)
+    let engine = SwitchEngine(
+        installedApps: demoApps,
+        executor: MockSystemExecutor(),
+        snapshotProvider: { _, _ in demoSnap },
+        startPolling: false
+    )
+    engine.dryRunMode = false
+    engine.logs = [
+        SwitchLogEntry(time: Date(), level: .ok, message: "星云 utun4 (172.18.0.1) 与 DNS (172.18.0.2) 已就绪，可安全使用 Claude。"),
+        SwitchLogEntry(time: Date().addingTimeInterval(-120), level: .info, message: "[演练模式 4/4] 校验 Clash Verge 全局 10 条 REJECT 规则通过。"),
+        SwitchLogEntry(time: Date().addingTimeInterval(-360), level: .info, message: "监控已启动，检测到 \(demoApps.count) 个已安装代理软件。"),
+    ]
+    return engine
+}
+
+@MainActor
+private func renderSwiftUIViewToPNG<V: View>(_ view: V, width: CGFloat, fixedHeight: CGFloat?, outFile: URL) -> Bool {
+    let sizedView: AnyView = fixedHeight.map { AnyView(view.frame(width: width, height: $0)) }
+        ?? AnyView(view.frame(width: width).fixedSize(horizontal: false, vertical: true))
+    let hosting = NSHostingController(rootView: sizedView)
+    hosting.view.layoutSubtreeIfNeeded()
+    let height = fixedHeight ?? max(hosting.view.fittingSize.height, 120)
+    hosting.view.frame = NSRect(x: 0, y: 0, width: width, height: height)
+
+    let win = NSWindow(
+        contentRect: NSRect(x: -10000, y: -10000, width: width, height: height),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+    )
+    win.appearance = NSAppearance(named: .aqua)
+    win.backgroundColor = .clear
+    win.isOpaque = false
+    win.contentViewController = hosting
+    win.setContentSize(NSSize(width: width, height: height))
+    win.orderBack(nil)
+
+    hosting.view.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+    hosting.view.layoutSubtreeIfNeeded()
+
+    let scale = 2
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: Int(width) * scale,
+        pixelsHigh: Int(height) * scale,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ) else {
+        win.orderOut(nil)
+        return false
+    }
+    rep.size = NSSize(width: width, height: height)
+    hosting.view.cacheDisplay(in: hosting.view.bounds, to: rep)
+    win.orderOut(nil)
+
+    guard let png = rep.representation(using: .png, properties: [:]) else {
+        return false
+    }
+    do {
+        try png.write(to: outFile)
+        return true
+    } catch {
+        return false
+    }
+}
+
 let args = CommandLine.arguments
 if args.contains("--dump-snapshot") {
     let apps = ProxyCatalog.installedApps()
@@ -129,6 +242,52 @@ if args.contains("--dump-snapshot") {
         exit(0)
     }
     exit(1)
+} else if let idx = args.firstIndex(of: "--render-screenshots"), idx + 1 < args.count {
+    let outDirPath = args[idx + 1]
+    MainActor.assumeIsolated {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
+        let outDir = URL(fileURLWithPath: outDirPath)
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let engine = makeSanitizedDemoEngine()
+        let clashVerge = engine.installedApps.first(where: { $0.id == "clash-verge" })
+            ?? ProxyCatalog.allApps.first(where: { $0.id == "clash-verge" })
+        let gate = ClaudeGatePrompt(
+            targetApp: clashVerge,
+            claudeCliPids: [3096],
+            claudeDesktopPids: [],
+            tokenMonitorPids: [2048]
+        )
+
+        let ok1 = renderSwiftUIViewToPNG(
+            MainWindowView(engine: engine),
+            width: 960,
+            fixedHeight: 680,
+            outFile: outDir.appendingPathComponent("desktop-console.png")
+        )
+        let ok2 = renderSwiftUIViewToPNG(
+            MenuBarPopoverView(engine: engine, onOpenMainWindow: {}, onQuitApp: {}),
+            width: 345,
+            fixedHeight: nil,
+            outFile: outDir.appendingPathComponent("menubar-popover.png")
+        )
+        let ok3 = renderSwiftUIViewToPNG(
+            ClaudeSafetyGateSheet(gate: gate, onConfirm: {}, onCancel: {}),
+            width: 470,
+            fixedHeight: nil,
+            outFile: outDir.appendingPathComponent("claude-safety-gate.png")
+        )
+
+        if ok1 && ok2 && ok3 {
+            print("Rendered 3 screenshots to \(outDirPath)")
+            exit(0)
+        } else {
+            fputs("Screenshot rendering failed: \(ok1) \(ok2) \(ok3)\n", stderr)
+            exit(1)
+        }
+    }
 } else {
     MainActor.assumeIsolated {
         let app = NSApplication.shared

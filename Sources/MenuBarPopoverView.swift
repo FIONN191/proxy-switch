@@ -131,6 +131,7 @@ struct MenuBarPopoverView: View {
             .background(EgoTheme.pageBg)
         }
         .frame(width: 345)
+        .background(EgoTheme.pageBg)
         .preferredColorScheme(.light)
         .sheet(item: $engine.pendingGate) { gate in
             ClaudeSafetyGateSheet(

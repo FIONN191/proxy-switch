@@ -5,3 +5,5 @@ build/
 *.log
 *.swp
 *.tmp
+*.dmg
+*.sha256

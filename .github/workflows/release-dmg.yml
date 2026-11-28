@@ -1,0 +1,96 @@
+name: Build and Sync DMG Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Sources/**"
+      - "Tests/**"
+      - "scripts/**"
+      - "pf-killswitch/**"
+      - ".github/workflows/release-dmg.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-dmg
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run unit tests
+        run: |
+          chmod +x scripts/*.sh
+          bash scripts/run_tests.sh
+
+      - name: Build signed app and DMG
+        run: |
+          REBUILD=1 bash scripts/build-dmg.sh ProxySwitch-arm64.dmg
+
+      - name: Publish or sync GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          BUILD_TIME="$(date -u +"%Y-%m-%d %H:%M UTC")"
+          SHA256="$(awk '{print $1}' build/ProxySwitch-arm64.dmg.sha256)"
+
+          cat > /tmp/release-notes.md <<EOF
+          **macOS 原生代理互斥切换端 (`ProxySwitch.app`) 自动同步构建**
+
+          - **构建提交**：\`${SHORT_SHA}\`
+          - **构建时间**：${BUILD_TIME}
+          - **架构要求**：Apple Silicon (arm64) · macOS 14+
+          - **DMG SHA-256**：\`${SHA256}\`
+
+          ### 安装方法
+          1. 下载下方 \`ProxySwitch-arm64.dmg\`，双击打开后将 \`ProxySwitch.app\` 拖入 \`Applications\`。
+          2. 首次打开如遇 macOS 未签名公证拦截提示，执行以下一行命令即可放行：
+             \`\`\`bash
+             xattr -dr com.apple.quarantine /Applications/ProxySwitch.app
+             \`\`\`
+          EOF
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TAGGED_DMG="build/ProxySwitch-${TAG}-arm64.dmg"
+            cp build/ProxySwitch-arm64.dmg "${TAGGED_DMG}"
+
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" build/ProxySwitch-arm64.dmg "${TAGGED_DMG}" build/ProxySwitch-arm64.dmg.sha256 --clobber
+              gh release edit "${TAG}" --title "ProxySwitch ${TAG}" --latest --notes-file /tmp/release-notes.md
+            else
+              gh release create "${TAG}" build/ProxySwitch-arm64.dmg "${TAGGED_DMG}" build/ProxySwitch-arm64.dmg.sha256 \
+                --title "ProxySwitch ${TAG}" \
+                --latest \
+                --notes-file /tmp/release-notes.md
+            fi
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f latest HEAD
+            git push -f origin refs/tags/latest
+
+            if gh release view latest >/dev/null 2>&1; then
+              gh release upload latest build/ProxySwitch-arm64.dmg build/ProxySwitch-arm64.dmg.sha256 --clobber
+              gh release edit latest --title "ProxySwitch (Latest Build)" --latest --notes-file /tmp/release-notes.md
+            else
+              gh release create latest build/ProxySwitch-arm64.dmg build/ProxySwitch-arm64.dmg.sha256 \
+                --title "ProxySwitch (Latest Build)" \
+                --latest \
+                --notes-file /tmp/release-notes.md
+            fi
+          fi

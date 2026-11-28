@@ -102,16 +102,17 @@ struct EgoPrimaryPillButtonStyle: ButtonStyle {
                 .padding(.horizontal, compact ? 11 : 14)
                 .padding(.vertical, compact ? 5.5 : 7)
                 .background(
-                    Capsule(style: .continuous)
+                    Capsule(style: .circular)
                         .fill(EgoTheme.primaryCtaGradient)
                 )
                 .overlay(
-                    Capsule(style: .continuous)
+                    Capsule(style: .circular)
                         .strokeBorder(
                             isHovered ? Color.white.opacity(0.55) : Color.black.opacity(0.12),
                             lineWidth: isHovered ? 1 : 0.5
                         )
                 )
+                .clipShape(Capsule(style: .circular))
                 .shadow(color: isHovered ? EgoTheme.blue5.opacity(0.42) : .clear, radius: 8, y: 1)
                 .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
                 .animation(.easeOut(duration: 0.16), value: isHovered)
@@ -143,13 +144,14 @@ struct EgoOutlinePillButtonStyle: ButtonStyle {
                 .padding(.horizontal, compact ? 11 : 13)
                 .padding(.vertical, compact ? 5 : 6.5)
                 .background(
-                    Capsule(style: .continuous)
+                    Capsule(style: .circular)
                         .fill(isHovered ? stroke.opacity(0.08) : Color.clear)
                 )
                 .overlay(
-                    Capsule(style: .continuous)
+                    Capsule(style: .circular)
                         .strokeBorder(stroke, lineWidth: 1)
                 )
+                .clipShape(Capsule(style: .circular))
                 .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
                 .animation(.easeOut(duration: 0.15), value: isHovered)
                 .onHover { isHovered = $0 }
@@ -174,9 +176,10 @@ struct EgoHeroInvertedPillStyle: ButtonStyle {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6.5)
                 .background(
-                    Capsule(style: .continuous)
+                    Capsule(style: .circular)
                         .fill(EgoTheme.blue0.opacity(isHovered ? 0.88 : 1.0))
                 )
+                .clipShape(Capsule(style: .circular))
                 .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
                 .animation(.easeOut(duration: 0.15), value: isHovered)
                 .onHover { isHovered = $0 }
@@ -201,12 +204,13 @@ struct EgoStatusChip: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .background(
-            Capsule(style: .continuous)
+            Capsule(style: .circular)
                 .fill(filled ? color.opacity(0.24) : color.opacity(0.10))
         )
         .overlay(
-            Capsule(style: .continuous)
+            Capsule(style: .circular)
                 .strokeBorder(color.opacity(0.25), lineWidth: 0.5)
         )
+        .clipShape(Capsule(style: .circular))
     }
 }

@@ -636,7 +636,7 @@ struct ClaudeSafetyGateSheet: View {
             .clipShape(EgoTheme.cardShape(10))
             .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
 
-            Text("另外：如果你日常 Chrome 里开着 `claude.ai` 标签页，也请顺手关闭该标签页（`GuixShop` 的后台出口检查在切走后也会刷新环境）。")
+            Text("另外：如果你日常 Chrome 里开着 claude.ai 标签页，也请顺手关闭该标签页（如有依赖当前出口 IP 的浏览器扩展，切走代理后也会同步刷新环境状态）。")
                 .font(.system(size: 11.5))
                 .foregroundColor(EgoTheme.text2)
 
