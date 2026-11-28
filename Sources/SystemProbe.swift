@@ -1,0 +1,536 @@
+import AppKit
+import Foundation
+import SQLite3
+
+struct EvaluationInput {
+    let timestamp: Date
+    let installedApps: [ProxyAppProfile]
+    let runningGuiBundleIds: [String: [Int32]]
+    let processRecords: [ProcessRecord]
+    let connectedVpnServices: Set<String>
+    let utunInterfaces: [UtunInterfaceInfo]
+    let systemProxy: SystemProxyState
+    let dnsServers: [String]
+    let anthropicSockets: [AnthropicSocketInfo]
+    let protection: ProtectionLayerStatus
+    let antifyIsIdle: Bool
+    let ignoreIdleAntify: Bool
+}
+
+enum SnapshotEvaluator {
+    static func evaluate(input: EvaluationInput) -> NetworkSnapshot {
+        var appStatuses: [RuntimeAppStatus] = []
+        var activeIds: [String] = []
+
+        for app in input.installedApps {
+            var guiPids = input.runningGuiBundleIds[app.bundleId] ?? []
+            if guiPids.isEmpty {
+                for proc in input.processRecords {
+                    let base = URL(fileURLWithPath: proc.comm).lastPathComponent
+                    if app.processNames.contains(base) {
+                        guiPids.append(proc.pid)
+                    } else if proc.fullCommand.contains(app.appPath + "/Contents/MacOS/") {
+                        guiPids.append(proc.pid)
+                    }
+                }
+            }
+            guiPids = Array(Set(guiPids)).sorted()
+
+            var corePids: [Int32] = []
+            for proc in input.processRecords {
+                let base = URL(fileURLWithPath: proc.comm).lastPathComponent
+                for core in app.coreProcessNames {
+                    if base == core || proc.fullCommand.contains(core) {
+                        corePids.append(proc.pid)
+                    }
+                }
+            }
+            corePids = Array(Set(corePids)).sorted()
+
+            let vpnConnected = app.ncServiceName.map { input.connectedVpnServices.contains($0) } ?? false
+            let isIdleDirect = (app.id == "antify") ? input.antifyIsIdle : false
+
+            let status = RuntimeAppStatus(
+                profile: app,
+                guiPids: guiPids,
+                corePids: corePids,
+                vpnConnected: vpnConnected,
+                isIdleDirect: isIdleDirect
+            )
+            appStatuses.append(status)
+
+            if status.isEffectiveActive(ignoreIdleAntify: input.ignoreIdleAntify) {
+                activeIds.append(app.id)
+            }
+        }
+
+        let dormantHelpers: [DormantHelperStatus] = ProxyCatalog.dormantHelpers.compactMap { spec in
+            let pids = input.processRecords.compactMap { proc -> Int32? in
+                let base = URL(fileURLWithPath: proc.comm).lastPathComponent
+                if base == spec.processName || proc.fullCommand.contains(spec.processName) {
+                    return proc.pid
+                }
+                return nil
+            }
+            guard !pids.isEmpty else { return nil }
+            return DormantHelperStatus(
+                id: spec.id,
+                processName: spec.processName,
+                ownerAppName: spec.ownerAppName,
+                pids: Array(Set(pids)).sorted()
+            )
+        }
+
+        var claudeCliPids: [Int32] = []
+        var claudeDesktopPids: [Int32] = []
+        var tokenMonitorPids: [Int32] = []
+
+        if let desktopPids = input.runningGuiBundleIds["com.anthropic.claudefordesktop"] {
+            claudeDesktopPids.append(contentsOf: desktopPids)
+        }
+        for proc in input.processRecords {
+            let base = URL(fileURLWithPath: proc.comm).lastPathComponent
+            if base == "claude" || proc.fullCommand.contains("/.local/share/claude/versions/") {
+                claudeCliPids.append(proc.pid)
+            } else if proc.fullCommand.contains("/Applications/Claude.app/Contents/MacOS/") {
+                claudeDesktopPids.append(proc.pid)
+            } else if proc.fullCommand.contains("/Applications/Token Monitor.app/") {
+                tokenMonitorPids.append(proc.pid)
+            }
+        }
+        claudeCliPids = Array(Set(claudeCliPids)).sorted()
+        claudeDesktopPids = Array(Set(claudeDesktopPids)).sorted()
+        tokenMonitorPids = Array(Set(tokenMonitorPids)).sorted()
+
+        let directLeakCount = input.anthropicSockets.filter { $0.isDirectPhysical }.count
+        let utun4Up = input.utunInterfaces.contains { $0.name == "utun4" && $0.isUp && $0.ipv4 == "172.18.0.1" }
+        let xingyunDnsReady = input.dnsServers.contains("172.18.0.2")
+        let xingyunRunning = activeIds.contains("xingyun")
+        let dirtyProxyWithXingyun = xingyunRunning && input.systemProxy.anyEnabled
+
+        let activeAppId: String? = (activeIds.count == 1) ? activeIds.first : nil
+        let conflictAppIds: [String] = (activeIds.count >= 2) ? activeIds : []
+
+        let verdict: SwitchVerdict
+        let headline: String
+        let detail: String
+
+        if !conflictAppIds.isEmpty {
+            let names = conflictAppIds.compactMap { id in
+                appStatuses.first(where: { $0.profile.id == id })?.profile.name
+            }.joined(separator: " + ")
+            verdict = .conflict
+            headline = "检测到多代理同时运行（\(names)）"
+            detail = "多个代理客户端同时运行可能争抢 utun 路由与 DNS，请通过一键切换清理多余代理。"
+        } else if directLeakCount > 0 {
+            verdict = .attention
+            headline = "警告：检测到 \(directLeakCount) 条物理网卡直连 Anthropic 连接"
+            detail = "请先退出 Claude / Token Monitor，确认星云就绪后再重开，避免旧长连接残留泄露真实 IP。"
+        } else if dirtyProxyWithXingyun {
+            verdict = .attention
+            headline = "警告：星云运行时存在残留系统代理"
+            detail = "当前系统代理处于开启状态（\(input.systemProxy.summaryText)），可能导致桌面端或浏览器绕过 utun4。"
+        } else if activeAppId == "xingyun" {
+            if utun4Up && xingyunDnsReady {
+                verdict = .claudeSafe
+                headline = "星云加速器已就绪 · Claude 安全可用"
+                detail = "utun4 (172.18.0.1) 与系统 DNS (172.18.0.2) 正常接管，系统代理已关闭。"
+            } else {
+                verdict = .attention
+                headline = "星云已启动，但 TUN 尚未就绪"
+                detail = "正在等待 astral-tun 拉起 utun4 (172.18.0.1) 与系统 DNS (172.18.0.2)，请暂勿启动 Claude。"
+            }
+        } else if let activeId = activeAppId,
+                  let activeProfile = appStatuses.first(where: { $0.profile.id == activeId })?.profile {
+            let claudeRunning = !claudeCliPids.isEmpty || !claudeDesktopPids.isEmpty || !tokenMonitorPids.isEmpty
+            if activeProfile.role == .generalBlocked {
+                let rejectCount = activeProfile.id == "clash-verge"
+                    ? input.protection.clashVergeRejectCount
+                    : input.protection.flClashRejectCount
+                if rejectCount >= 10 && !claudeRunning {
+                    verdict = .generalProtected
+                    headline = "\(activeProfile.name) 运行中 · 已屏蔽 Claude (\(rejectCount) 条 REJECT)"
+                    detail = "所有 Anthropic/Claude 流量将在本地被 REJECT 拦截，可放心使用其他节点。"
+                } else if claudeRunning {
+                    verdict = .attention
+                    headline = "\(activeProfile.name) 运行中，但检测到 Claude 相关进程仍在运行"
+                    detail = "建议立即退出 Claude / Token Monitor；如需使用 Claude 请切回星云加速器。"
+                } else {
+                    verdict = .generalUnprotected
+                    headline = "\(activeProfile.name) 运行中 · 拦截规则不足 10 条（当前 \(rejectCount) 条）"
+                    detail = "请核对全局 REJECT 规则是否被意外覆盖。"
+                }
+            } else {
+                if claudeRunning {
+                    verdict = .attention
+                    headline = "\(activeProfile.name) 运行中且 Claude 未退出"
+                    detail = "该代理未单独配置 Claude REJECT 规则，请立刻退出 Claude 与 Token Monitor！"
+                } else {
+                    verdict = .generalUnprotected
+                    headline = "\(activeProfile.name) 运行中 · 请勿开启 Claude"
+                    detail = "该代理为通用线路，切回星云加速器并确认绿灯后再使用 Claude。"
+                }
+            }
+        } else {
+            verdict = .directClean
+            let pfNote = input.protection.pfAnchorInstalled ? "macOS pf 物理网卡兜底已开启" : "pf 物理网卡兜底未安装"
+            headline = "当前无活跃代理（纯直连状态）"
+            detail = "\(pfNote)。打开任意代理前确认 Claude / Token Monitor 已处于关闭状态。"
+        }
+
+        return NetworkSnapshot(
+            timestamp: input.timestamp,
+            appStatuses: appStatuses,
+            dormantHelpers: dormantHelpers,
+            utunInterfaces: input.utunInterfaces,
+            systemProxy: input.systemProxy,
+            dnsServers: input.dnsServers,
+            claudeCliPids: claudeCliPids,
+            claudeDesktopPids: claudeDesktopPids,
+            tokenMonitorPids: tokenMonitorPids,
+            anthropicSockets: input.anthropicSockets,
+            protection: input.protection,
+            antifyIsIdle: input.antifyIsIdle,
+            ignoreIdleAntify: input.ignoreIdleAntify,
+            conflictAppIds: conflictAppIds,
+            activeAppId: activeAppId,
+            dirtySystemProxyWithXingyun: dirtyProxyWithXingyun,
+            directLeakCount: directLeakCount,
+            verdict: verdict,
+            headline: headline,
+            detailMessage: detail
+        )
+    }
+}
+
+enum SystemProbe {
+    static func collect(installedApps: [ProxyAppProfile], ignoreIdleAntify: Bool) -> NetworkSnapshot {
+        let runningApps = NSWorkspace.shared.runningApplications
+        var bundlePids: [String: [Int32]] = [:]
+        for app in runningApps {
+            if let bid = app.bundleIdentifier {
+                bundlePids[bid, default: []].append(app.processIdentifier)
+            }
+        }
+
+        let psOut = runCommand("/bin/ps", ["-axo", "pid=,comm="])
+        let processRecords = parseProcessRecords(psOut)
+
+        let proxyOut = runCommand("/usr/sbin/scutil", ["--proxy"])
+        let systemProxy = parseScutilProxy(proxyOut)
+
+        let dnsOut = runCommand("/usr/sbin/scutil", ["--dns"])
+        let dnsServers = parseScutilDns(dnsOut)
+
+        let ncOut = runCommand("/usr/sbin/scutil", ["--nc", "list"])
+        let connectedVpn = parseConnectedNcServices(ncOut)
+
+        let ifOut = runCommand("/sbin/ifconfig", [])
+        let utuns = parseUtunInterfaces(ifOut)
+
+        let netstatOut = runCommand("/usr/sbin/netstat", ["-anv", "-p", "tcp"])
+        let sockets = parseAnthropicSockets(netstatOut)
+
+        let antifyIdle = checkAntifyIsIdleDirect()
+        let protection = readProtectionLayerStatus()
+
+        let input = EvaluationInput(
+            timestamp: Date(),
+            installedApps: installedApps,
+            runningGuiBundleIds: bundlePids,
+            processRecords: processRecords,
+            connectedVpnServices: connectedVpn,
+            utunInterfaces: utuns,
+            systemProxy: systemProxy,
+            dnsServers: dnsServers,
+            anthropicSockets: sockets,
+            protection: protection,
+            antifyIsIdle: antifyIdle,
+            ignoreIdleAntify: ignoreIdleAntify
+        )
+        return SnapshotEvaluator.evaluate(input: input)
+    }
+
+    static func runCommand(_ launchPath: String, _ arguments: [String]) -> String {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: launchPath)
+        proc.arguments = arguments
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return String(data: data, encoding: .utf8) ?? ""
+        } catch {
+            return ""
+        }
+    }
+
+    static func parseProcessRecords(_ output: String) -> [ProcessRecord] {
+        var result: [ProcessRecord] = []
+        for raw in output.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 2, let pid = Int32(parts[0]) else { continue }
+            let cmd = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            result.append(ProcessRecord(pid: pid, comm: cmd, fullCommand: cmd))
+        }
+        return result
+    }
+
+    static func parseScutilProxy(_ output: String) -> SystemProxyState {
+        var map: [String: String] = [:]
+        for raw in output.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard let sep = line.range(of: " : ") else { continue }
+            let k = String(line[..<sep.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let v = String(line[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
+            map[k] = v
+        }
+        return SystemProxyState(
+            httpEnabled: map["HTTPEnable"] == "1",
+            httpsEnabled: map["HTTPSEnable"] == "1",
+            socksEnabled: map["SOCKSEnable"] == "1",
+            pacEnabled: map["ProxyAutoConfigEnable"] == "1",
+            httpHost: map["HTTPProxy"] ?? "",
+            httpPort: Int(map["HTTPPort"] ?? "") ?? 0,
+            socksHost: map["SOCKSProxy"] ?? "",
+            socksPort: Int(map["SOCKSPort"] ?? "") ?? 0
+        )
+    }
+
+    static func parseScutilDns(_ output: String) -> [String] {
+        var seen: [String] = []
+        for raw in output.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("nameserver[") else { continue }
+            if let colon = line.range(of: " : ") {
+                let ip = String(line[colon.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if !ip.isEmpty && !seen.contains(ip) {
+                    seen.append(ip)
+                }
+            }
+        }
+        return seen
+    }
+
+    static func parseConnectedNcServices(_ output: String) -> Set<String> {
+        var connected: Set<String> = []
+        for raw in output.split(separator: "\n") {
+            let line = String(raw)
+            guard line.contains("(Connected)") else { continue }
+            if let firstQuote = line.firstIndex(of: "\""),
+               let secondQuote = line[line.index(after: firstQuote)...].firstIndex(of: "\"") {
+                let name = String(line[line.index(after: firstQuote)..<secondQuote])
+                connected.insert(name)
+            }
+        }
+        return connected
+    }
+
+    static func parseUtunInterfaces(_ output: String) -> [UtunInterfaceInfo] {
+        var interfaces: [UtunInterfaceInfo] = []
+        var currentName: String?
+        var currentUp = false
+        var currentIPv4: String?
+
+        func flush() {
+            if let name = currentName {
+                interfaces.append(UtunInterfaceInfo(name: name, ipv4: currentIPv4, isUp: currentUp))
+            }
+        }
+
+        for raw in output.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(raw)
+            if !line.hasPrefix("\t") && !line.hasPrefix(" ") && !line.isEmpty {
+                flush()
+                currentName = nil
+                currentUp = false
+                currentIPv4 = nil
+                if let colon = line.firstIndex(of: ":") {
+                    let iface = String(line[..<colon])
+                    if iface.hasPrefix("utun") {
+                        currentName = iface
+                        currentUp = line.contains("<UP,") || line.contains(",UP,") || line.contains(",UP>")
+                    }
+                }
+            } else if currentName != nil {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("inet ") {
+                    let comps = trimmed.split(separator: " ")
+                    if comps.count >= 2 {
+                        currentIPv4 = String(comps[1])
+                    }
+                }
+            }
+        }
+        flush()
+        return interfaces
+    }
+
+    static func parseAnthropicSockets(_ output: String) -> [AnthropicSocketInfo] {
+        var result: [AnthropicSocketInfo] = []
+        for raw in output.split(separator: "\n") {
+            let line = String(raw)
+            guard line.contains("ESTABLISHED") else { continue }
+            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard parts.count >= 12 else { continue }
+            let local = parts[3]
+            let remote = parts[4]
+            guard isAnthropicEndpoint(remote) else { continue }
+            let localIp = stripPort(local)
+            let isDirect = localIp.hasPrefix("192.168.") || localIp.hasPrefix("10.")
+            let pid = Int32(parts[10]) ?? 0
+            result.append(AnthropicSocketInfo(
+                localAddress: local,
+                remoteAddress: remote,
+                pid: pid,
+                isDirectPhysical: isDirect
+            ))
+        }
+        return result
+    }
+
+    static func stripPort(_ addr: String) -> String {
+        guard let dot = addr.lastIndex(of: ".") else { return addr }
+        return String(addr[..<dot])
+    }
+
+    static func isAnthropicEndpoint(_ endpoint: String) -> Bool {
+        let ip = stripPort(endpoint)
+        let octets = ip.split(separator: ".").compactMap { Int($0) }
+        guard octets.count == 4 else { return false }
+        if octets[0] == 160 && octets[1] == 79 && (104...111).contains(octets[2]) {
+            return true
+        }
+        if octets[0] == 153 && octets[1] == 61 && (224...227).contains(octets[2]) {
+            return true
+        }
+        return false
+    }
+
+    static func readProtectionLayerStatus() -> ProtectionLayerStatus {
+        let fm = FileManager.default
+        let pfPath = "/etc/pf.anchors/com.local.anthropic-killswitch"
+        var pfInstalled = false
+        if let attrs = try? fm.attributesOfItem(atPath: pfPath),
+           let size = attrs[.size] as? NSNumber {
+            pfInstalled = size.intValue > 0
+        }
+
+        let home = fm.homeDirectoryForCurrentUser.path
+        let cvProfilesDir = "\(home)/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/profiles"
+        let cvScript = "\(cvProfilesDir)/Script.js"
+        var cvCount = 0
+        if let txt = try? String(contentsOfFile: cvScript, encoding: .utf8) {
+            cvCount = max(cvCount, countRejectRules(in: txt))
+        }
+        if let entries = try? fm.contentsOfDirectory(atPath: cvProfilesDir) {
+            for entry in entries where entry.hasSuffix(".yaml") && !entry.contains(".bak.") {
+                let path = "\(cvProfilesDir)/\(entry)"
+                if let txt = try? String(contentsOfFile: path, encoding: .utf8) {
+                    cvCount = max(cvCount, countRejectRules(in: txt))
+                }
+            }
+        }
+
+        let flDb = "\(home)/Library/Application Support/com.follow.clash/database.sqlite"
+        let flCount = queryFlClashRejectCount(dbPath: flDb)
+
+        return ProtectionLayerStatus(
+            pfAnchorInstalled: pfInstalled,
+            clashVergeRejectCount: cvCount,
+            flClashRejectCount: flCount
+        )
+    }
+
+    private static func countRejectRules(in text: String) -> Int {
+        let keywords = [
+            "anthropic.com,REJECT",
+            "claude.ai,REJECT",
+            "claude.com,REJECT",
+            "claudeusercontent.com,REJECT",
+            "clau.de,REJECT",
+            "160.79.104.0/21,REJECT",
+            "153.61.224.0/22,REJECT",
+            "2607:6bc0::/48,REJECT",
+            "PROCESS-NAME,claude,REJECT",
+            "PROCESS-NAME,Claude,REJECT",
+        ]
+        return keywords.filter { text.contains($0) }.count
+    }
+
+    private static func queryFlClashRejectCount(dbPath: String) -> Int {
+        guard FileManager.default.fileExists(atPath: dbPath) else { return 0 }
+        var db: OpaquePointer?
+        let uri = "file:\(dbPath)?mode=ro&immutable=1"
+        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK,
+              let db = db else {
+            if let db = db { sqlite3_close(db) }
+            return 0
+        }
+        defer { sqlite3_close(db) }
+
+        let sql = """
+        SELECT COUNT(*) FROM rules
+        WHERE profile_id IS NULL
+          AND rule_target = 'REJECT'
+          AND (
+            content LIKE '%anthropic%'
+            OR content LIKE '%claude%'
+            OR content LIKE '%clau.de%'
+            OR content LIKE '160.79%'
+            OR content LIKE '153.61%'
+            OR content LIKE '2607:6bc0%'
+          );
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {
+            return 0
+        }
+        defer { sqlite3_finalize(stmt) }
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            return Int(sqlite3_column_int(stmt, 0))
+        }
+        return 0
+    }
+
+    static func checkAntifyIsIdleDirect() -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let dbPath = "\(home)/Library/Group Containers/group.app.com.lester.Antify/Library/Application Support/Configuration/Configuration.store"
+        guard FileManager.default.fileExists(atPath: dbPath) else { return false }
+
+        var db: OpaquePointer?
+        let uri = "file:\(dbPath)?mode=ro&immutable=1"
+        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK,
+              let db = db else {
+            if let db = db { sqlite3_close(db) }
+            return false
+        }
+        defer { sqlite3_close(db) }
+
+        func scalarInt(_ q: String) -> Int {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, q, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else { return -1 }
+            defer { sqlite3_finalize(stmt) }
+            return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int(stmt, 0)) : -1
+        }
+
+        let rules = scalarInt("SELECT COUNT(*) FROM ZAPPRULE")
+        let proxies = scalarInt("SELECT COUNT(*) FROM ZPROXYSERVERPROFILE")
+        let groups = scalarInt("SELECT COUNT(*) FROM ZPROXYGROUPPROFILE")
+        guard rules == 0 && proxies == 0 && groups == 0 else { return false }
+
+        var stmt: OpaquePointer?
+        let qMode = "SELECT ZDEFAULTMODE FROM ZAPPCONFIGURATION WHERE ZISACTIVE = 1 LIMIT 1"
+        guard sqlite3_prepare_v2(db, qMode, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else { return false }
+        defer { sqlite3_finalize(stmt) }
+        if sqlite3_step(stmt) == SQLITE_ROW, let cStr = sqlite3_column_text(stmt, 0) {
+            return String(cString: cStr).lowercased() == "direct"
+        }
+        return false
+    }
+}

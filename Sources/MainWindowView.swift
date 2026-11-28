@@ -1,0 +1,672 @@
+import AppKit
+import SwiftUI
+
+struct MainWindowView: View {
+    @ObservedObject var engine: SwitchEngine
+    @State private var showAllApps = false
+
+    private var pinnedStatuses: [RuntimeAppStatus] {
+        engine.snapshot.appStatuses.filter { engine.pinnedIds.contains($0.profile.id) }
+    }
+
+    private var otherStatuses: [RuntimeAppStatus] {
+        engine.snapshot.appStatuses.filter { !engine.pinnedIds.contains($0.profile.id) }
+    }
+
+    private var conflictApps: [RuntimeAppStatus] {
+        engine.snapshot.appStatuses.filter { engine.snapshot.conflictAppIds.contains($0.profile.id) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            heroHeader
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    telemetryStrip
+                    alertBanners
+                    mainColumns
+                }
+                .padding(18)
+            }
+            .background(EgoTheme.pageBg)
+        }
+        .frame(minWidth: 920, minHeight: 660)
+        .background(EgoTheme.pageBg)
+        .preferredColorScheme(.light)
+        .sheet(item: $engine.pendingGate) { gate in
+            ClaudeSafetyGateSheet(
+                gate: gate,
+                onConfirm: { engine.confirmGateAndSwitch() },
+                onCancel: { engine.cancelGate() }
+            )
+        }
+    }
+
+    // MARK: - Hero Header (lite.ego.app deep navy to sky blue)
+
+    private var heroHeader: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text("proxy")
+                        .font(.system(size: 24, weight: .semibold))
+                        .fontWidth(.expanded)
+                        .foregroundColor(.white)
+                    Text("(switch)")
+                        .font(.system(size: 22, weight: .light))
+                        .italic()
+                        .foregroundColor(EgoTheme.blue1.opacity(0.92))
+                }
+
+                EgoStatusChip(
+                    text: engine.snapshot.verdict.title,
+                    color: EgoTheme.verdictColor(engine.snapshot.verdict),
+                    filled: true
+                )
+
+                Spacer()
+
+                Toggle(isOn: $engine.dryRunMode) {
+                    Text("演练模式")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(EgoTheme.blue0)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .help("开启后点击切换只输出模拟步骤，不会退出或启动任何真实软件。")
+
+                Button("立即体检") {
+                    engine.refreshNow()
+                }
+                .buttonStyle(EgoHeroInvertedPillStyle())
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(engine.snapshot.headline)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text(engine.snapshot.detailMessage)
+                        .font(.system(size: 12))
+                        .foregroundColor(EgoTheme.blue1.opacity(0.92))
+                        .lineLimit(2)
+                }
+                Spacer()
+                if engine.isSwitching {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text(engine.switchingStatusText)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(EgoTheme.blue0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.white.opacity(0.14)))
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 16)
+        .background(
+            ZStack {
+                EgoTheme.heroGradient
+                RadialGradient(
+                    colors: [Color.white.opacity(0.16), Color.clear],
+                    center: .topTrailing,
+                    startRadius: 10,
+                    endRadius: 360
+                )
+            }
+        )
+    }
+
+    // MARK: - 4-Column Hairline Telemetry Strip
+
+    private var telemetryStrip: some View {
+        HStack(spacing: 0) {
+            telemetryCell(
+                title: "TUN / 虚拟网卡",
+                value: engine.snapshot.utun4Up
+                    ? "utun4 (172.18.0.1)"
+                    : (engine.snapshot.utunInterfaces.isEmpty
+                        ? "无活跃 utun"
+                        : engine.snapshot.utunInterfaces.map { "\($0.name)\($0.ipv4.map { " (\($0))" } ?? "")" }.joined(separator: ", ")),
+                sub: "DNS: \(engine.snapshot.dnsServers.isEmpty ? "默认" : engine.snapshot.dnsServers.joined(separator: ", "))",
+                dotColor: engine.snapshot.utun4Up ? EgoTheme.green : (engine.snapshot.activeAppId != nil ? EgoTheme.blue5 : EgoTheme.text3)
+            )
+            dividerV
+            telemetryCell(
+                title: "系统代理（scutil）",
+                value: engine.snapshot.systemProxy.summaryText,
+                sub: engine.snapshot.dirtySystemProxyWithXingyun ? "警告：与星云互斥，建议清零" : "与当前模式匹配",
+                dotColor: engine.snapshot.dirtySystemProxyWithXingyun ? EgoTheme.red : (engine.snapshot.systemProxy.anyEnabled ? EgoTheme.amber : EgoTheme.green)
+            )
+            dividerV
+            telemetryCell(
+                title: "三层防封护盾",
+                value: engine.snapshot.protection.pfAnchorInstalled ? "pf 物理拦截 已装" : "pf 未安装",
+                sub: "ClashVerge \(engine.snapshot.protection.clashVergeRejectCount)/10 · FlClash \(engine.snapshot.protection.flClashRejectCount)/10",
+                dotColor: (engine.snapshot.protection.pfAnchorInstalled && engine.snapshot.protection.clashVergeRejectCount >= 10 && engine.snapshot.protection.flClashRejectCount >= 10)
+                    ? EgoTheme.green : EgoTheme.amber
+            )
+            dividerV
+            telemetryCell(
+                title: "Claude 与直连检测",
+                value: engine.snapshot.claudeProcessSummary,
+                sub: engine.snapshot.directLeakCount > 0
+                    ? "发现 \(engine.snapshot.directLeakCount) 条物理网卡直连！"
+                    : "en0 无直连 Anthropic 残留",
+                dotColor: engine.snapshot.directLeakCount > 0
+                    ? EgoTheme.red
+                    : (engine.snapshot.hasClaudeProcessRunning ? (engine.snapshot.verdict == .claudeSafe ? EgoTheme.green : EgoTheme.amber) : EgoTheme.text3)
+            )
+        }
+        .background(EgoTheme.surface1)
+        .clipShape(EgoTheme.cardShape(10))
+        .overlay(
+            EgoTheme.cardShape(10)
+                .strokeBorder(EgoTheme.hairline, lineWidth: 1)
+        )
+    }
+
+    private func telemetryCell(title: String, value: String, sub: String, dotColor: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Circle().fill(dotColor).frame(width: 6.5, height: 6.5)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(EgoTheme.text3)
+            }
+            Text(value)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundColor(EgoTheme.text0)
+                .lineLimit(1)
+            Text(sub)
+                .font(.system(size: 11))
+                .foregroundColor(EgoTheme.text2)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private var dividerV: some View {
+        Rectangle()
+            .fill(EgoTheme.hairline)
+            .frame(width: 1)
+            .padding(.vertical, 8)
+    }
+
+    // MARK: - Conflict / Dirty Proxy Alert Banners
+
+    @ViewBuilder
+    private var alertBanners: some View {
+        if !conflictApps.isEmpty {
+            HStack(spacing: 12) {
+                Circle().fill(EgoTheme.red).frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("检测到多个代理客户端正在运行：\(conflictApps.map { $0.profile.name }.joined(separator: "、"))")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(EgoTheme.text0)
+                    Text("同时开启会争抢 utun 路由与 DNS。请选择下方要保留的目标代理点击「切换至此」，将自动优雅退出其余代理。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(EgoTheme.text2)
+                }
+                Spacer()
+                if let xingyun = engine.installedApps.first(where: { $0.id == "xingyun" }) {
+                    Button("仅保留星云") {
+                        engine.requestSwitch(to: xingyun)
+                    }
+                    .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                }
+            }
+            .padding(12)
+            .background(EgoTheme.red.opacity(0.08))
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.red.opacity(0.35), lineWidth: 1))
+        }
+
+        if engine.pendingDirtyProxyFix || engine.snapshot.dirtySystemProxyWithXingyun {
+            HStack(spacing: 12) {
+                Circle().fill(EgoTheme.amber).frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("检测到残留系统代理：\(engine.snapshot.systemProxy.summaryText)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(EgoTheme.text0)
+                    Text("这可能让浏览器或桌面端绕过星云 utun4，建议一键清零 Wi-Fi 系统代理。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(EgoTheme.text2)
+                }
+                Spacer()
+                Button("一键清零系统代理") {
+                    engine.fixDirtySystemProxy()
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle(compact: true, danger: true))
+            }
+            .padding(12)
+            .background(EgoTheme.amber.opacity(0.10))
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.amber.opacity(0.45), lineWidth: 1))
+        }
+    }
+
+    // MARK: - Main 2-Column Workspace
+
+    private var mainColumns: some View {
+        HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 14) {
+                pinnedSection
+                allInstalledSection
+            }
+            .frame(maxWidth: .infinity)
+
+            rightRail
+                .frame(width: 285)
+        }
+    }
+
+    private var pinnedSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("置顶核心代理")
+                    .font(.system(size: 18, weight: .semibold))
+                    .fontWidth(.expanded)
+                    .foregroundColor(EgoTheme.blue8)
+                Spacer()
+                Button("全部断开（纯直连）") {
+                    engine.requestSwitch(to: nil)
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                .disabled(engine.isSwitching)
+            }
+
+            VStack(spacing: 0) {
+                ForEach(Array(pinnedStatuses.enumerated()), id: \.element.id) { idx, status in
+                    if idx > 0 {
+                        Divider().background(EgoTheme.hairline)
+                    }
+                    ProxyRowView(
+                        status: status,
+                        isPinned: true,
+                        ignoreIdleAntify: engine.ignoreIdleAntify,
+                        isSwitching: engine.isSwitching,
+                        onSwitch: { engine.requestSwitch(to: status.profile) },
+                        onTogglePin: { engine.togglePin(status.profile.id) }
+                    )
+                }
+            }
+            .background(EgoTheme.surface1)
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+        }
+    }
+
+    private var allInstalledSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showAllApps.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("全部已装代理（防冲突监控 · \(otherStatuses.count) 个）")
+                        .font(.system(size: 14, weight: .semibold))
+                        .fontWidth(.expanded)
+                        .foregroundColor(EgoTheme.blue8)
+                    Image(systemName: showAllApps ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(EgoTheme.blue8)
+                    Spacer()
+                    let runningOthers = otherStatuses.filter { $0.isEffectiveActive(ignoreIdleAntify: engine.ignoreIdleAntify) }.count
+                    if runningOthers > 0 {
+                        EgoStatusChip(text: "\(runningOthers) 个运行中", color: EgoTheme.amber)
+                    } else if engine.antifyIsIdleSummary {
+                        EgoStatusChip(text: "Antify 空转已忽略", color: EgoTheme.text3)
+                    } else {
+                        Text("全部静默")
+                            .font(.system(size: 11))
+                            .foregroundColor(EgoTheme.text3)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            if showAllApps {
+                VStack(spacing: 0) {
+                    ForEach(Array(otherStatuses.enumerated()), id: \.element.id) { idx, status in
+                        if idx > 0 {
+                            Divider().background(EgoTheme.hairline)
+                        }
+                        ProxyRowView(
+                            status: status,
+                            isPinned: false,
+                            ignoreIdleAntify: engine.ignoreIdleAntify,
+                            isSwitching: engine.isSwitching,
+                            onSwitch: { engine.requestSwitch(to: status.profile) },
+                            onTogglePin: { engine.togglePin(status.profile.id) }
+                        )
+                    }
+                }
+                .background(EgoTheme.surface2)
+                .clipShape(EgoTheme.cardShape(10))
+                .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+            }
+        }
+    }
+
+    // MARK: - Right Rail (Helpers, Quick Tools & Audit Timeline)
+
+    private var rightRail: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("切换守则 & 快捷工具")
+                    .font(.system(size: 14, weight: .semibold))
+                    .fontWidth(.expanded)
+                    .foregroundColor(EgoTheme.blue8)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(isOn: $engine.ignoreIdleAntify) {
+                        Text("忽略空转的 Antify（direct 且 0 规则）")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(EgoTheme.text1)
+                    }
+                    .toggleStyle(.checkbox)
+
+                    Divider().background(EgoTheme.hairline)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("随系统常驻的休眠 Helper（不抢 TUN）")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(EgoTheme.text3)
+                        if engine.snapshot.dormantHelpers.isEmpty {
+                            Text("当前无常驻 Helper")
+                                .font(.system(size: 11))
+                                .foregroundColor(EgoTheme.text3)
+                        } else {
+                            ForEach(engine.snapshot.dormantHelpers) { helper in
+                                HStack {
+                                    Circle().fill(EgoTheme.text4).frame(width: 5, height: 5)
+                                    Text(helper.ownerAppName)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(EgoTheme.text2)
+                                    Spacer()
+                                    Text("PID \(helper.pids.map(String.init).joined(separator: ","))")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(EgoTheme.text3)
+                                }
+                            }
+                        }
+                    }
+
+                    Divider().background(EgoTheme.hairline)
+
+                    HStack(spacing: 8) {
+                        Button("pf 兜底目录") {
+                            let fm = FileManager.default
+                            let home = fm.homeDirectoryForCurrentUser
+                            let candidates = [
+                                Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("pf-killswitch"),
+                                home.appendingPathComponent(".gemini/antigravity/scratch/anthropic-pf-killswitch"),
+                                URL(fileURLWithPath: "/etc/pf.anchors"),
+                            ]
+                            let target = candidates.first(where: { fm.fileExists(atPath: $0.path) }) ?? URL(fileURLWithPath: "/etc/pf.anchors")
+                            NSWorkspace.shared.open(target)
+                        }
+                        .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+
+                        Button("清零代理") {
+                            engine.fixDirtySystemProxy()
+                        }
+                        .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                    }
+                }
+                .padding(12)
+                .background(EgoTheme.surface1)
+                .clipShape(EgoTheme.cardShape(10))
+                .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("切换审计日志")
+                    .font(.system(size: 14, weight: .semibold))
+                    .fontWidth(.expanded)
+                    .foregroundColor(EgoTheme.blue8)
+
+                VStack(alignment: .leading, spacing: 0) {
+                    if engine.logs.isEmpty {
+                        Text("暂无操作记录")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(EgoTheme.text3)
+                            .padding(12)
+                    } else {
+                        ForEach(Array(engine.logs.prefix(12).enumerated()), id: \.element.id) { idx, entry in
+                            if idx > 0 {
+                                Divider().background(EgoTheme.hairline)
+                            }
+                            HStack(alignment: .top, spacing: 6) {
+                                Circle()
+                                    .fill(logColor(entry.level))
+                                    .frame(width: 6, height: 6)
+                                    .padding(.top, 5)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(entry.message)
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(EgoTheme.text1)
+                                    Text(Self.timeFmt.string(from: entry.time))
+                                        .font(.system(size: 10))
+                                        .foregroundColor(EgoTheme.text3)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                        }
+                    }
+                }
+                .background(EgoTheme.surface1)
+                .clipShape(EgoTheme.cardShape(10))
+                .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+            }
+        }
+    }
+
+    private func logColor(_ level: SwitchLogEntry.Level) -> Color {
+        switch level {
+        case .info: return EgoTheme.blue5
+        case .ok: return EgoTheme.green
+        case .warn: return EgoTheme.amber
+        case .error: return EgoTheme.red
+        }
+    }
+
+    private static let timeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+}
+
+private extension SwitchEngine {
+    var antifyIsIdleSummary: Bool {
+        snapshot.antifyIsIdle && ignoreIdleAntify
+    }
+}
+
+struct ProxyRowView: View {
+    let status: RuntimeAppStatus
+    let isPinned: Bool
+    let ignoreIdleAntify: Bool
+    let isSwitching: Bool
+    let onSwitch: () -> Void
+    let onTogglePin: () -> Void
+
+    private var isEffectiveActive: Bool {
+        status.isEffectiveActive(ignoreIdleAntify: ignoreIdleAntify)
+    }
+
+    private var roleColor: Color {
+        switch status.profile.role {
+        case .claudeDedicated: return EgoTheme.green
+        case .generalBlocked: return EgoTheme.blue5
+        case .general: return EgoTheme.amber
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if isEffectiveActive {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(status.profile.id == "xingyun" ? EgoTheme.green : EgoTheme.blue5)
+                    .frame(width: 3.5, height: 34)
+            }
+
+            Image(nsImage: NSWorkspace.shared.icon(forFile: status.profile.appPath))
+                .resizable()
+                .frame(width: 30, height: 30)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(status.profile.name)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(EgoTheme.text0)
+
+                    EgoStatusChip(text: status.profile.role.rawValue, color: roleColor)
+
+                    if status.profile.id == "antify" && status.isIdleDirect && status.isRunningAny {
+                        EgoStatusChip(text: "空转未接管", color: EgoTheme.text3)
+                    } else if isEffectiveActive {
+                        EgoStatusChip(text: "运行中", color: EgoTheme.green)
+                    }
+                }
+
+                Text(statusDetailLine)
+                    .font(.system(size: 11))
+                    .foregroundColor(EgoTheme.text2)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            if status.profile.id != "xingyun" {
+                Button {
+                    onTogglePin()
+                } label: {
+                    Image(systemName: isPinned ? "star.fill" : "star")
+                        .font(.system(size: 12))
+                        .foregroundColor(isPinned ? EgoTheme.blue5 : EgoTheme.text3)
+                }
+                .buttonStyle(.plain)
+                .help(isPinned ? "从置顶区移除" : "置顶到核心列表")
+            }
+
+            if isEffectiveActive {
+                Button("重新体检") {
+                    onSwitch()
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                .disabled(isSwitching)
+            } else {
+                Button("切换至此") {
+                    onSwitch()
+                }
+                .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                .disabled(isSwitching)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(isEffectiveActive ? EgoTheme.activeTint.opacity(0.65) : Color.clear)
+    }
+
+    private var statusDetailLine: String {
+        var parts: [String] = []
+        if !status.guiPids.isEmpty {
+            parts.append("GUI PID \(status.guiPids.map(String.init).joined(separator: ","))")
+        }
+        if !status.corePids.isEmpty {
+            parts.append("内核 PID \(status.corePids.map(String.init).joined(separator: ","))")
+        }
+        if status.vpnConnected {
+            parts.append("macOS VPN 已连接")
+        }
+        if parts.isEmpty {
+            return status.profile.tunHint.map { "待命（接管 \($0)）" } ?? "未运行"
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+struct ClaudeSafetyGateSheet: View {
+    let gate: ClaudeGatePrompt
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(EgoTheme.red)
+                    .frame(width: 10, height: 10)
+                Text("Claude 安全门禁拦截")
+                    .font(.system(size: 18, weight: .semibold))
+                    .fontWidth(.expanded)
+                    .foregroundColor(EgoTheme.blue8)
+            }
+
+            Text("你正准备切换到「\(gate.targetDisplayName)」，但后台仍有以下会向 Anthropic 发请求的进程处于运行状态：")
+                .font(.system(size: 12.5))
+                .foregroundColor(EgoTheme.text1)
+
+            VStack(alignment: .leading, spacing: 6) {
+                if !gate.tokenMonitorPids.isEmpty {
+                    gateRow("Token Monitor（后台每 5 分钟轮询额度）", pids: gate.tokenMonitorPids)
+                }
+                if !gate.claudeDesktopPids.isEmpty {
+                    gateRow("Claude Desktop 桌面端", pids: gate.claudeDesktopPids)
+                }
+                if !gate.claudeCliPids.isEmpty {
+                    gateRow("claude Code CLI 终端会话", pids: gate.claudeCliPids)
+                }
+            }
+            .padding(12)
+            .background(EgoTheme.surface2)
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+
+            Text("另外：如果你日常 Chrome 里开着 `claude.ai` 标签页，也请顺手关闭该标签页（`GuixShop` 的后台出口检查在切走后也会刷新环境）。")
+                .font(.system(size: 11.5))
+                .foregroundColor(EgoTheme.text2)
+
+            HStack {
+                Button("取消，保留星云") {
+                    onCancel()
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle())
+                Spacer()
+                Button("安全退出以上进程并切换") {
+                    onConfirm()
+                }
+                .buttonStyle(EgoPrimaryPillButtonStyle())
+            }
+        }
+        .padding(20)
+        .frame(width: 470)
+        .background(EgoTheme.surface1)
+    }
+
+    private func gateRow(_ label: String, pids: [Int32]) -> some View {
+        HStack {
+            Circle().fill(EgoTheme.amber).frame(width: 6, height: 6)
+            Text(label)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(EgoTheme.text0)
+            Spacer()
+            Text("PID \(pids.map(String.init).joined(separator: ", "))")
+                .font(.system(size: 11))
+                .foregroundColor(EgoTheme.text3)
+        }
+    }
+}

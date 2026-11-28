@@ -1,0 +1,4 @@
+# Block direct outbound traffic to Anthropic official IP ranges on physical interfaces.
+# Traffic encapsulated into VPN/TUN interfaces (such as utun4) is unaffected.
+table <anthropic_direct_block> const { 160.79.104.0/21, 153.61.224.0/22, 2607:6bc0::/48 }
+block drop out quick on { en0 en1 en2 en3 en4 en5 en6 en7 en8 } to <anthropic_direct_block>

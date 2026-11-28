@@ -1,0 +1,156 @@
+import AppKit
+import SwiftUI
+
+struct MenuBarPopoverView: View {
+    @ObservedObject var engine: SwitchEngine
+    let onOpenMainWindow: () -> Void
+    let onQuitApp: () -> Void
+
+    private var pinnedStatuses: [RuntimeAppStatus] {
+        engine.snapshot.appStatuses.filter { engine.pinnedIds.contains($0.profile.id) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Compact navy-blue hero header
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text("proxy")
+                            .font(.system(size: 15, weight: .semibold))
+                            .fontWidth(.expanded)
+                            .foregroundColor(.white)
+                        Text("(switch)")
+                            .font(.system(size: 14, weight: .light))
+                            .italic()
+                            .foregroundColor(EgoTheme.blue1)
+                    }
+                    Spacer()
+                    EgoStatusChip(
+                        text: engine.snapshot.verdict.shortBadge,
+                        color: EgoTheme.verdictColor(engine.snapshot.verdict),
+                        filled: true
+                    )
+                }
+
+                Text(engine.snapshot.headline)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(EgoTheme.blue0)
+                    .lineLimit(2)
+
+                if engine.dryRunMode {
+                    Text("演练模式开启中（仅模拟，不改真实进程）")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(EgoTheme.amber)
+                }
+            }
+            .padding(14)
+            .background(EgoTheme.heroGradient)
+
+            VStack(alignment: .leading, spacing: 10) {
+                // Quick telemetry strip
+                VStack(alignment: .leading, spacing: 4) {
+                    miniRow("TUN / DNS", engine.snapshot.utun4Up ? "utun4 · 172.18.0.2" : (engine.snapshot.utunInterfaces.first?.name ?? "无活跃 utun"))
+                    miniRow("系统代理", engine.snapshot.systemProxy.summaryText)
+                    miniRow("Claude 进程", engine.snapshot.claudeProcessSummary)
+                }
+                .padding(10)
+                .background(EgoTheme.surface1)
+                .clipShape(EgoTheme.cardShape(8))
+                .overlay(EgoTheme.cardShape(8).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+
+                // Pinned proxy quick switch list
+                VStack(spacing: 0) {
+                    ForEach(Array(pinnedStatuses.enumerated()), id: \.element.id) { idx, st in
+                        if idx > 0 {
+                            Divider().background(EgoTheme.hairline)
+                        }
+                        let active = st.isEffectiveActive(ignoreIdleAntify: engine.ignoreIdleAntify)
+                        HStack(spacing: 8) {
+                            Image(nsImage: NSWorkspace.shared.icon(forFile: st.profile.appPath))
+                                .resizable()
+                                .frame(width: 20, height: 20)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(st.profile.name)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(EgoTheme.text0)
+                                Text(st.profile.role.rawValue)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(EgoTheme.text3)
+                            }
+                            Spacer()
+                            if active {
+                                EgoStatusChip(text: "当前", color: EgoTheme.green)
+                            } else {
+                                Button("切换") {
+                                    engine.requestSwitch(to: st.profile)
+                                }
+                                .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                                .disabled(engine.isSwitching)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(active ? EgoTheme.activeTint.opacity(0.6) : Color.clear)
+                    }
+                }
+                .background(EgoTheme.surface1)
+                .clipShape(EgoTheme.cardShape(8))
+                .overlay(EgoTheme.cardShape(8).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+
+                if engine.snapshot.hasClaudeProcessRunning && engine.snapshot.activeAppId != "xingyun" {
+                    Text("⚠️ 非星云状态下检测到 Claude 进程运行中，请打开控制台处理。")
+                        .font(.system(size: 11))
+                        .foregroundColor(EgoTheme.red)
+                }
+
+                // Footer actions
+                HStack(spacing: 8) {
+                    Button("打开桌面控制台") {
+                        onOpenMainWindow()
+                    }
+                    .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+
+                    Button("断开全部") {
+                        engine.requestSwitch(to: nil)
+                    }
+                    .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                    .disabled(engine.isSwitching)
+
+                    Spacer()
+
+                    Button("退出") {
+                        onQuitApp()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(EgoTheme.text3)
+                }
+            }
+            .padding(12)
+            .background(EgoTheme.pageBg)
+        }
+        .frame(width: 345)
+        .preferredColorScheme(.light)
+        .sheet(item: $engine.pendingGate) { gate in
+            ClaudeSafetyGateSheet(
+                gate: gate,
+                onConfirm: { engine.confirmGateAndSwitch() },
+                onCancel: { engine.cancelGate() }
+            )
+        }
+    }
+
+    private func miniRow(_ k: String, _ v: String) -> some View {
+        HStack {
+            Text(k)
+                .font(.system(size: 11))
+                .foregroundColor(EgoTheme.text3)
+            Spacer()
+            Text(v)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(EgoTheme.text1)
+                .lineLimit(1)
+        }
+    }
+}

@@ -1,0 +1,499 @@
+import Foundation
+
+enum ProxyRole: String, Codable, Equatable {
+    case claudeDedicated = "Claude 专属"
+    case generalBlocked = "其他 IP（已屏蔽 Claude）"
+    case general = "其他 IP（通用代理）"
+}
+
+struct ProxyAppProfile: Identifiable, Codable, Equatable, Hashable {
+    let id: String
+    let name: String
+    let appPath: String
+    let bundleId: String
+    let processNames: [String]
+    let coreProcessNames: [String]
+    let tunHint: String?
+    let ncServiceName: String?
+    let role: ProxyRole
+    let defaultPinned: Bool
+    let supportsIdleCheck: Bool
+
+    var isInstalled: Bool {
+        FileManager.default.fileExists(atPath: appPath)
+    }
+}
+
+struct DormantHelperSpec: Identifiable, Equatable {
+    let id: String
+    let processName: String
+    let ownerAppName: String
+}
+
+enum SwitchVerdict: String, Codable, Equatable {
+    case claudeSafe
+    case generalProtected
+    case generalUnprotected
+    case directClean
+    case conflict
+    case attention
+
+    var title: String {
+        switch self {
+        case .claudeSafe: return "绿灯 · 星云护航中"
+        case .generalProtected: return "蓝灯 · Clash 已锁 Claude"
+        case .generalUnprotected: return "黄灯 · 通用代理无拦截"
+        case .directClean: return "灰灯 · 纯直连（无代理）"
+        case .conflict: return "红灯 · 多代理冲突"
+        case .attention: return "警告 · 存在隐患"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .claudeSafe: return "星云安全"
+        case .generalProtected: return "Clash安全"
+        case .generalUnprotected: return "通用代理"
+        case .directClean: return "纯直连"
+        case .conflict: return "代理冲突"
+        case .attention: return "有隐患"
+        }
+    }
+}
+
+struct ProcessRecord: Equatable {
+    let pid: Int32
+    let comm: String
+    let fullCommand: String
+}
+
+struct SystemProxyState: Codable, Equatable {
+    let httpEnabled: Bool
+    let httpsEnabled: Bool
+    let socksEnabled: Bool
+    let pacEnabled: Bool
+    let httpHost: String
+    let httpPort: Int
+    let socksHost: String
+    let socksPort: Int
+
+    var anyEnabled: Bool {
+        httpEnabled || httpsEnabled || socksEnabled || pacEnabled
+    }
+
+    var summaryText: String {
+        var parts: [String] = []
+        if httpEnabled { parts.append("HTTP(\(httpHost):\(httpPort))") }
+        if httpsEnabled { parts.append("HTTPS") }
+        if socksEnabled { parts.append("SOCKS(\(socksHost):\(socksPort))") }
+        if pacEnabled { parts.append("PAC") }
+        return parts.isEmpty ? "全关闭 (0)" : parts.joined(separator: " + ")
+    }
+}
+
+struct UtunInterfaceInfo: Codable, Equatable {
+    let name: String
+    let ipv4: String?
+    let isUp: Bool
+}
+
+struct AnthropicSocketInfo: Codable, Equatable, Identifiable {
+    var id: String { "\(localAddress)->\(remoteAddress):\(pid)" }
+    let localAddress: String
+    let remoteAddress: String
+    let pid: Int32
+    let isDirectPhysical: Bool
+}
+
+struct ProtectionLayerStatus: Codable, Equatable {
+    let pfAnchorInstalled: Bool
+    let clashVergeRejectCount: Int
+    let flClashRejectCount: Int
+}
+
+struct RuntimeAppStatus: Codable, Equatable, Identifiable {
+    var id: String { profile.id }
+    let profile: ProxyAppProfile
+    let guiPids: [Int32]
+    let corePids: [Int32]
+    let vpnConnected: Bool
+    let isIdleDirect: Bool
+
+    var isRunningAny: Bool {
+        !guiPids.isEmpty || !corePids.isEmpty || vpnConnected
+    }
+
+    /// True if this app is actively taking over or expected to take over traffic (excludes idle direct Antify if ignored).
+    func isEffectiveActive(ignoreIdleAntify: Bool) -> Bool {
+        if profile.id == "antify" && isIdleDirect && ignoreIdleAntify && corePids.isEmpty && !vpnConnected {
+            return false
+        }
+        return isRunningAny
+    }
+}
+
+struct DormantHelperStatus: Codable, Equatable, Identifiable {
+    let id: String
+    let processName: String
+    let ownerAppName: String
+    let pids: [Int32]
+}
+
+struct NetworkSnapshot: Codable, Equatable {
+    let timestamp: Date
+    let appStatuses: [RuntimeAppStatus]
+    let dormantHelpers: [DormantHelperStatus]
+    let utunInterfaces: [UtunInterfaceInfo]
+    let systemProxy: SystemProxyState
+    let dnsServers: [String]
+    let claudeCliPids: [Int32]
+    let claudeDesktopPids: [Int32]
+    let tokenMonitorPids: [Int32]
+    let anthropicSockets: [AnthropicSocketInfo]
+    let protection: ProtectionLayerStatus
+    let antifyIsIdle: Bool
+    let ignoreIdleAntify: Bool
+    let conflictAppIds: [String]
+    let activeAppId: String?
+    let dirtySystemProxyWithXingyun: Bool
+    let directLeakCount: Int
+    let verdict: SwitchVerdict
+    let headline: String
+    let detailMessage: String
+
+    var utun4Up: Bool {
+        utunInterfaces.contains { $0.name == "utun4" && $0.isUp && $0.ipv4 == "172.18.0.1" }
+    }
+
+    var xingyunDnsReady: Bool {
+        dnsServers.contains("172.18.0.2")
+    }
+
+    var hasClaudeProcessRunning: Bool {
+        !claudeCliPids.isEmpty || !claudeDesktopPids.isEmpty || !tokenMonitorPids.isEmpty
+    }
+
+    var claudeProcessSummary: String {
+        var items: [String] = []
+        if !claudeCliPids.isEmpty { items.append("claude CLI (\(claudeCliPids.count))") }
+        if !claudeDesktopPids.isEmpty { items.append("Claude Desktop (\(claudeDesktopPids.count))") }
+        if !tokenMonitorPids.isEmpty { items.append("Token Monitor (\(tokenMonitorPids.count))") }
+        return items.isEmpty ? "全部未运行" : items.joined(separator: "、")
+    }
+}
+
+struct ClaudeGatePrompt: Identifiable, Equatable {
+    let id = UUID()
+    let targetApp: ProxyAppProfile?
+    let claudeCliPids: [Int32]
+    let claudeDesktopPids: [Int32]
+    let tokenMonitorPids: [Int32]
+
+    var targetDisplayName: String {
+        targetApp?.name ?? "纯直连（断开所有代理）"
+    }
+}
+
+struct SwitchLogEntry: Identifiable, Equatable {
+    enum Level: String {
+        case info = "INFO"
+        case ok = "OK"
+        case warn = "WARN"
+        case error = "ERR"
+    }
+    let id = UUID()
+    let time: Date
+    let level: Level
+    let message: String
+}
+
+enum ProxyCatalog {
+    static let allApps: [ProxyAppProfile] = [
+        ProxyAppProfile(
+            id: "xingyun",
+            name: "星云加速器",
+            appPath: "/Applications/星云加速器.app",
+            bundleId: "com.locklayertech.astral-win",
+            processNames: ["星云加速器"],
+            coreProcessNames: ["astral-tun"],
+            tunHint: "utun4",
+            ncServiceName: nil,
+            role: .claudeDedicated,
+            defaultPinned: true,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "clash-verge",
+            name: "Clash Verge",
+            appPath: "/Applications/Clash Verge.app",
+            bundleId: "io.github.clash-verge-rev.clash-verge-rev",
+            processNames: ["clash-verge", "Clash Verge"],
+            coreProcessNames: ["verge-mihomo"],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .generalBlocked,
+            defaultPinned: true,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "flclash",
+            name: "FlClash",
+            appPath: "/Applications/FlClash.app",
+            bundleId: "com.follow.clash",
+            processNames: ["FlClash"],
+            coreProcessNames: ["FlClashCore"],
+            tunHint: "FlClash",
+            ncServiceName: nil,
+            role: .generalBlocked,
+            defaultPinned: true,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "shadowrocket",
+            name: "Shadowrocket",
+            appPath: "/Applications/Shadowrocket.app",
+            bundleId: "com.liguangming.Shadowrocket",
+            processNames: ["Shadowrocket"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: "Shadowrocket",
+            role: .general,
+            defaultPinned: true,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "antify",
+            name: "Antify",
+            appPath: "/Applications/Antify.app",
+            bundleId: "com.lester.Antify",
+            processNames: ["Antify"],
+            coreProcessNames: ["com.lester.Antify.AntifyCore"],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: true
+        ),
+        ProxyAppProfile(
+            id: "pangeavpn",
+            name: "PangeaVPN",
+            appPath: "/Applications/PangeaVPN.app",
+            bundleId: "com.pangea.pangeavpn",
+            processNames: ["PangeaVPN"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "topsap",
+            name: "TopSAP",
+            appPath: "/Applications/TopSAP.app",
+            bundleId: "com.electron.topsap",
+            processNames: ["TopSAP"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "zodaccess",
+            name: "ZodAccess",
+            appPath: "/Applications/ZodAccess.app",
+            bundleId: "com.zacctech.zodaccess",
+            processNames: ["ZodAccess"],
+            coreProcessNames: ["com.zacctech.zodaccess.sysext"],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "clashmac",
+            name: "ClashMac",
+            appPath: "/Applications/ClashMac.app",
+            bundleId: "app.clashmac",
+            processNames: ["ClashMac"],
+            coreProcessNames: ["ClashMacCore", "mihomo"],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "clash-hako",
+            name: "Clash",
+            appPath: "/Applications/Clash.app",
+            bundleId: "com.hako.network",
+            processNames: ["Clash"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "stash",
+            name: "Stash",
+            appPath: "/Applications/Stash.app",
+            bundleId: "ws.stash.app.mac",
+            processNames: ["Stash"],
+            coreProcessNames: ["StashCore"],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "v2rayn",
+            name: "v2rayN",
+            appPath: "/Applications/v2rayN.app",
+            bundleId: "2dust.v2rayN",
+            processNames: ["v2rayN"],
+            coreProcessNames: ["xray", "sing-box"],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "hzvpn",
+            name: "HZVPN",
+            appPath: "/Applications/HZVPN.app",
+            bundleId: "com.idtkl.huozhongvpn.macos",
+            processNames: ["HZVPN"],
+            coreProcessNames: ["com.idtkl.huozhongvpn.macextension"],
+            tunHint: nil,
+            ncServiceName: "HZVPN",
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "ppvpn",
+            name: "PPVPN",
+            appPath: "/Applications/PPVPN.app",
+            bundleId: "com.peakpassvpn.ppvpn.desktop",
+            processNames: ["PPVPN"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "quickq",
+            name: "QuickQ For Mac",
+            appPath: "/Applications/QuickQ For Mac.app",
+            bundleId: "io.quickqmacos",
+            processNames: ["QuickQ For Mac"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "singlink",
+            name: "星连VPN",
+            appPath: "/Applications/SingLinkVPN.app",
+            bundleId: "com.singlink.vpn",
+            processNames: ["SingLinkVPN"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "awcloud",
+            name: "阿伟云",
+            appPath: "/Applications/阿伟云.app",
+            bundleId: "com.awcloud.client",
+            processNames: ["阿伟云"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "luoyun",
+            name: "Luoyun",
+            appPath: "/Applications/Luoyun.app",
+            bundleId: "com.luoyun.app",
+            processNames: ["Luoyun"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "yzcloud",
+            name: "影子",
+            appPath: "/Applications/影子.app",
+            bundleId: "com.yzcloud.client",
+            processNames: ["影子"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "jumeng",
+            name: "聚盟云",
+            appPath: "/Applications/聚盟云.app",
+            bundleId: "com.jumengcloud",
+            processNames: ["聚盟云"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+        ProxyAppProfile(
+            id: "jgjs",
+            name: "JGJS",
+            appPath: "/Applications/JGJS.app",
+            bundleId: "JGJS",
+            processNames: ["jgjs", "JGJS"],
+            coreProcessNames: [],
+            tunHint: nil,
+            ncServiceName: nil,
+            role: .general,
+            defaultPinned: false,
+            supportsIdleCheck: false
+        ),
+    ]
+
+    static let dormantHelpers: [DormantHelperSpec] = [
+        DormantHelperSpec(id: "clash-verge-service", processName: "clash-verge-service", ownerAppName: "Clash Verge 服务"),
+        DormantHelperSpec(id: "clashmac-helper", processName: "app.clashmac.helper", ownerAppName: "ClashMac Helper"),
+        DormantHelperSpec(id: "pangea-daemon", processName: "PangeaDaemon", ownerAppName: "PangeaVPN 守护进程"),
+        DormantHelperSpec(id: "local-topserv", processName: "LocalTopserv", ownerAppName: "TopSAP 后台服务"),
+        DormantHelperSpec(id: "singlink-helper", processName: "network.singlink.core.helper", ownerAppName: "星连VPN Helper"),
+        DormantHelperSpec(id: "ppvpn-agent", processName: "PPVPN Agent", ownerAppName: "PPVPN 登录项"),
+    ]
+
+    static func installedApps() -> [ProxyAppProfile] {
+        allApps.filter { $0.isInstalled }
+    }
+}
