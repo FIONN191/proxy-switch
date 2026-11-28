@@ -6,15 +6,20 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var engine: SwitchEngine!
+    private var updater: UpdateManager!
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var mainWindow: NSWindow?
-    private var cancellable: AnyCancellable?
+    private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
 
         engine = SwitchEngine()
+        updater = UpdateManager(startAutoCheck: true)
+        updater.onLog = { [weak engine] level, msg in
+            engine?.appendLog(level, msg)
+        }
         setupStatusItem()
         setupMainWindow()
         bindStatusTitle()
@@ -47,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         popover.contentViewController = NSHostingController(
             rootView: MenuBarPopoverView(
                 engine: engine,
+                updater: updater,
                 onOpenMainWindow: { [weak self] in
                     self?.popover.performClose(nil)
                     self?.showMainWindow()
@@ -59,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func setupMainWindow() {
-        let rootView = MainWindowView(engine: engine)
+        let rootView = MainWindowView(engine: engine, updater: updater)
         let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
@@ -78,11 +84,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func bindStatusTitle() {
-        cancellable = engine.$snapshot
+        Publishers.CombineLatest(engine.$snapshot, updater.$state)
             .receive(on: RunLoop.main)
-            .sink { [weak self] snap in
+            .sink { [weak self] snap, _ in
                 self?.updateStatusButton(snap)
             }
+            .store(in: &cancellables)
     }
 
     private func updateStatusButton(_ snap: NetworkSnapshot) {
@@ -95,7 +102,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .directClean: dot = "⚪"
         case .conflict, .attention: dot = "🔴"
         }
-        button.title = "\(dot) \(snap.verdict.shortBadge)"
+        let updateBadge = updater?.hasMenuBarIndicator == true ? " ↑" : ""
+        button.title = "\(dot) \(snap.verdict.shortBadge)\(updateBadge)"
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
@@ -257,6 +265,10 @@ if args.contains("--dump-snapshot") {
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
         let engine = makeSanitizedDemoEngine()
+        let demoUpdater = UpdateManager(
+            startAutoCheck: false,
+            localBuild: LocalBuildInfo(version: "1.0.0", buildCommit: "main", buildTime: "")
+        )
         let clashVerge = engine.installedApps.first(where: { $0.id == "clash-verge" })
             ?? ProxyCatalog.allApps.first(where: { $0.id == "clash-verge" })
         let gate = ClaudeGatePrompt(
@@ -267,13 +279,13 @@ if args.contains("--dump-snapshot") {
         )
 
         let ok1 = renderSwiftUIViewToPNG(
-            MainWindowView(engine: engine),
+            MainWindowView(engine: engine, updater: demoUpdater),
             width: 960,
             fixedHeight: 680,
             outFile: outDir.appendingPathComponent("desktop-console.png")
         )
         let ok2 = renderSwiftUIViewToPNG(
-            MenuBarPopoverView(engine: engine, onOpenMainWindow: {}, onQuitApp: {}),
+            MenuBarPopoverView(engine: engine, updater: demoUpdater, onOpenMainWindow: {}, onQuitApp: {}),
             width: 345,
             fixedHeight: nil,
             outFile: outDir.appendingPathComponent("menubar-popover.png")

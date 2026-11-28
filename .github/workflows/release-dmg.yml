@@ -44,20 +44,42 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          SHORT_SHA="$(git rev-parse --short HEAD)"
-          BUILD_TIME="$(date -u +"%Y-%m-%d %H:%M UTC")"
+          APP_PLIST="build/ProxySwitch.app/Contents/Info.plist"
+          APP_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${APP_PLIST}")"
+          BUILD_COMMIT="$(/usr/libexec/PlistBuddy -c "Print :ProxySwitchBuildCommit" "${APP_PLIST}")"
+          BUILD_TIME_ISO="$(/usr/libexec/PlistBuddy -c "Print :ProxySwitchBuildTime" "${APP_PLIST}")"
           SHA256="$(awk '{print $1}' build/ProxySwitch-arm64.dmg.sha256)"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            DMG_URL="https://github.com/FIONN191/proxy-switch/releases/download/${TAG}/ProxySwitch-arm64.dmg"
+            RELEASE_URL="https://github.com/FIONN191/proxy-switch/releases/tag/${TAG}"
+          else
+            DMG_URL="https://github.com/FIONN191/proxy-switch/releases/latest/download/ProxySwitch-arm64.dmg"
+            RELEASE_URL="https://github.com/FIONN191/proxy-switch/releases/latest"
+          fi
+
+          APP_VERSION="${APP_VERSION}" \
+          BUILD_COMMIT="${BUILD_COMMIT}" \
+          BUILD_TIME_ISO="${BUILD_TIME_ISO}" \
+          DMG_URL="${DMG_URL}" \
+          SHA256="${SHA256}" \
+          RELEASE_URL="${RELEASE_URL}" \
+          COMMIT_MSG="${COMMIT_MSG}" \
+          python3 -c 'import json, os; data = {"version": os.environ["APP_VERSION"], "buildCommit": os.environ["BUILD_COMMIT"], "buildTime": os.environ["BUILD_TIME_ISO"], "dmgUrl": os.environ["DMG_URL"], "dmgSha256": os.environ["SHA256"], "releaseUrl": os.environ["RELEASE_URL"], "notes": os.environ["COMMIT_MSG"][:120]}; open("build/version.json", "w", encoding="utf-8").write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")'
 
           cat > /tmp/release-notes.md <<EOF
           **macOS 原生代理互斥切换端 (`ProxySwitch.app`) 自动同步构建**
 
-          - **构建提交**：\`${SHORT_SHA}\`
-          - **构建时间**：${BUILD_TIME}
+          - **版本号**：\`v${APP_VERSION}\`
+          - **构建提交**：\`${BUILD_COMMIT}\`
+          - **构建时间**：${BUILD_TIME_ISO}
           - **架构要求**：Apple Silicon (arm64) · macOS 14+
           - **DMG SHA-256**：\`${SHA256}\`
 
           ### 安装方法
-          1. 下载下方 \`ProxySwitch-arm64.dmg\`，双击打开后将 \`ProxySwitch.app\` 拖入 \`Applications\`。
+          1. 下载下方 \`ProxySwitch-arm64.dmg\`，双击打开后将 \`ProxySwitch.app\` 拖入 \`Applications\`（已安装旧版可在 App 内直接一键更新）。
           2. 首次打开如遇 macOS 未签名公证拦截提示，执行以下一行命令即可放行：
              \`\`\`bash
              xattr -dr com.apple.quarantine /Applications/ProxySwitch.app
@@ -70,10 +92,10 @@ jobs:
             cp build/ProxySwitch-arm64.dmg "${TAGGED_DMG}"
 
             if gh release view "${TAG}" >/dev/null 2>&1; then
-              gh release upload "${TAG}" build/ProxySwitch-arm64.dmg "${TAGGED_DMG}" build/ProxySwitch-arm64.dmg.sha256 --clobber
+              gh release upload "${TAG}" build/ProxySwitch-arm64.dmg "${TAGGED_DMG}" build/ProxySwitch-arm64.dmg.sha256 build/version.json --clobber
               gh release edit "${TAG}" --title "ProxySwitch ${TAG}" --latest --notes-file /tmp/release-notes.md
             else
-              gh release create "${TAG}" build/ProxySwitch-arm64.dmg "${TAGGED_DMG}" build/ProxySwitch-arm64.dmg.sha256 \
+              gh release create "${TAG}" build/ProxySwitch-arm64.dmg "${TAGGED_DMG}" build/ProxySwitch-arm64.dmg.sha256 build/version.json \
                 --title "ProxySwitch ${TAG}" \
                 --latest \
                 --notes-file /tmp/release-notes.md
@@ -85,10 +107,10 @@ jobs:
             git push -f origin refs/tags/latest
 
             if gh release view latest >/dev/null 2>&1; then
-              gh release upload latest build/ProxySwitch-arm64.dmg build/ProxySwitch-arm64.dmg.sha256 --clobber
+              gh release upload latest build/ProxySwitch-arm64.dmg build/ProxySwitch-arm64.dmg.sha256 build/version.json --clobber
               gh release edit latest --title "ProxySwitch (Latest Build)" --latest --notes-file /tmp/release-notes.md
             else
-              gh release create latest build/ProxySwitch-arm64.dmg build/ProxySwitch-arm64.dmg.sha256 \
+              gh release create latest build/ProxySwitch-arm64.dmg build/ProxySwitch-arm64.dmg.sha256 build/version.json \
                 --title "ProxySwitch (Latest Build)" \
                 --latest \
                 --notes-file /tmp/release-notes.md

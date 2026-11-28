@@ -54,6 +54,9 @@
 4. **`pf-killswitch` 内核级物理网卡兜底（`pf-killswitch/`）**
    - 在 macOS 原生防火墙 `/etc/pf.anchors/` 中阻止物理网卡（`en0`–`en8`）直连 Anthropic 官方 IP 段（`160.79.104.0/21`、`153.61.224.0/22`、`2607:6bc0::/48`），完全放行 `utun*` 隧道流量。
    - 通过系统级 `LaunchDaemon` 开机早于登录加载，封死加速器启动前或异常退出时的直连空窗。
+5. **应用内自动检查更新与 SHA-256 校验一键原地升级**
+   - 支持开启/关闭「启动及每 6 小时自动检查更新」，自动对比 GitHub Releases 最新发布的 `version.json`（版本号 + 提交 SHA + UTC 构建时间），有新版本时在顶部菜单栏显示 `↑` 徽标并在控制台弹窗提醒。
+   - 点击「立即更新并重启」后自动下载 `ProxySwitch-arm64.dmg`、逐字节校验 SHA-256 与 `codesign` 签名完整性、清除隔离属性并原子替换当前 `.app` 后自动重启。
 
 ---
 
@@ -62,11 +65,12 @@
 ```text
 proxy-switch/
 ├── .github/workflows/
-│   └── release-dmg.yml          # 自动测试、构建 DMG 并同步更新 latest Release
+│   └── release-dmg.yml          # 自动测试、构建 DMG 与 version.json 并同步更新 latest Release
 ├── Sources/                     # SwiftUI + AppKit 原生源码
 │   ├── Models.swift             # 代理目录、状态模型与评估结果
 │   ├── SystemProbe.swift        # 纯只读系统探测器与 SnapshotEvaluator
 │   ├── SwitchEngine.swift       # 安全互斥切换状态机与 Dry-Run 模拟
+│   ├── UpdateManager.swift      # GitHub Releases version.json 检查与 SHA-256 原地自更新
 │   ├── EgoTheme.swift           # 视觉主题与组件样式
 │   ├── MainWindowView.swift     # 桌面控制台界面
 │   ├── MenuBarPopoverView.swift # 顶部菜单栏弹窗界面

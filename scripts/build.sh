@@ -25,6 +25,8 @@ iconutil -c icns "${ICONSET_DIR}" -o "${RES_DIR}/AppIcon.icns"
 rm -rf "${ICONSET_DIR}" "${BASE_PNG}"
 
 echo "[2/4] 编译原生 SwiftUI + AppKit 二进制..."
+BUILD_COMMIT="$(git -C "${ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 swiftc \
   -swift-version 5 \
   -O \
@@ -36,6 +38,7 @@ swiftc \
   "${ROOT}/Sources/Models.swift" \
   "${ROOT}/Sources/SystemProbe.swift" \
   "${ROOT}/Sources/SwitchEngine.swift" \
+  "${ROOT}/Sources/UpdateManager.swift" \
   "${ROOT}/Sources/EgoTheme.swift" \
   "${ROOT}/Sources/MainWindowView.swift" \
   "${ROOT}/Sources/MenuBarPopoverView.swift" \
@@ -43,7 +46,7 @@ swiftc \
   -o "${MACOS_DIR}/ProxySwitch"
 
 echo "[3/4] 写入 Info.plist..."
-cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
+cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -72,6 +75,10 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>ProxySwitchBuildCommit</key>
+  <string>${BUILD_COMMIT}</string>
+  <key>ProxySwitchBuildTime</key>
+  <string>${BUILD_TIME}</string>
 </dict>
 </plist>
 PLIST

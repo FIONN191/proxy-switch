@@ -246,6 +246,53 @@ func testShadowrocketAutoConfigAndXingyunGuard() {
     print("PASS: testShadowrocketAutoConfigAndXingyunGuard")
 }
 
+func testUpdateEvaluatorComparison() {
+    let dmgURL = "https://github.com/FIONN191/proxy-switch/releases/latest/download/ProxySwitch-arm64.dmg"
+    let dummySha = String(repeating: "a", count: 64)
+
+    // 1. Same version + same commit -> false even if CI time is newer
+    let sameCommitLocal = LocalBuildInfo(version: "1.0.0", buildCommit: "866b7f6", buildTime: "2026-11-28T09:00:00Z")
+    let sameCommitRemote = RemoteReleaseInfo(version: "1.0.0", buildCommit: "866b7f6", buildTime: "2026-11-28T09:10:00Z", dmgUrl: dmgURL, dmgSha256: dummySha, releaseUrl: nil, notes: nil)
+    expect(!UpdateEvaluator.isUpdateAvailable(local: sameCommitLocal, remote: sameCommitRemote), "Same commit must not trigger false update")
+
+    // 2. Same version + different commit + newer buildTime -> true
+    let newerRemote = RemoteReleaseInfo(version: "1.0.0", buildCommit: "deadbee", buildTime: "2026-11-28T10:00:00Z", dmgUrl: dmgURL, dmgSha256: dummySha, releaseUrl: nil, notes: nil)
+    expect(UpdateEvaluator.isUpdateAvailable(local: sameCommitLocal, remote: newerRemote), "Newer remote commit + timestamp must offer update")
+
+    // 3. Same version + different commit + older remote buildTime (local dev build ahead of CI) -> false
+    let olderRemote = RemoteReleaseInfo(version: "1.0.0", buildCommit: "1111111", buildTime: "2026-11-28T08:00:00Z", dmgUrl: dmgURL, dmgSha256: dummySha, releaseUrl: nil, notes: nil)
+    expect(!UpdateEvaluator.isUpdateAvailable(local: sameCommitLocal, remote: olderRemote), "Older remote buildTime must not offer downgrade")
+
+    // 4. Higher semver vs lower semver
+    let higherSemver = RemoteReleaseInfo(version: "1.1.0", buildCommit: "866b7f6", buildTime: "2026-11-28T08:00:00Z", dmgUrl: dmgURL, dmgSha256: dummySha, releaseUrl: nil, notes: nil)
+    expect(UpdateEvaluator.isUpdateAvailable(local: sameCommitLocal, remote: higherSemver), "Higher semver must offer update")
+
+    let lowerSemver = RemoteReleaseInfo(version: "0.9.9", buildCommit: "deadbee", buildTime: "2026-11-29T00:00:00Z", dmgUrl: dmgURL, dmgSha256: dummySha, releaseUrl: nil, notes: nil)
+    expect(!UpdateEvaluator.isUpdateAvailable(local: sameCommitLocal, remote: lowerSemver), "Lower semver must not offer update")
+
+    // 5. Unknown local build without commit/time vs valid CI build -> true
+    let legacyLocal = LocalBuildInfo(version: "1.0.0", buildCommit: "unknown", buildTime: "")
+    expect(UpdateEvaluator.isUpdateAvailable(local: legacyLocal, remote: newerRemote), "Legacy build without metadata should update to tracked CI build")
+    print("PASS: testUpdateEvaluatorComparison")
+}
+
+func testUpdateEvaluatorSHA256() {
+    let payload = Data("proxy-switch-dmg-payload".utf8)
+    let hex = UpdateEvaluator.sha256Hex(data: payload)
+    expect(hex.count == 64, "SHA-256 hex length must be 64, got \(hex.count)")
+    expect(UpdateEvaluator.verifySHA256(data: payload, expectedHex: "  \(hex.uppercased()) \n"), "verifySHA256(data:) must handle whitespace & uppercase")
+    expect(!UpdateEvaluator.verifySHA256(data: Data("tampered".utf8), expectedHex: hex), "Tampered payload must fail SHA-256")
+    expect(!UpdateEvaluator.verifySHA256(data: payload, expectedHex: "not-hex"), "Malformed SHA-256 must fail")
+
+    let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("proxyswitch-sha-test-\(UUID().uuidString).bin")
+    defer { try? FileManager.default.removeItem(at: tmpURL) }
+    try! payload.write(to: tmpURL)
+
+    expect(try! UpdateEvaluator.verifySHA256(fileURL: tmpURL, expectedHex: hex), "verifySHA256(fileURL:) must pass on matching file")
+    expect(!(try! UpdateEvaluator.verifySHA256(fileURL: tmpURL, expectedHex: String(repeating: "0", count: 64))), "verifySHA256(fileURL:) must fail on wrong digest")
+    print("PASS: testUpdateEvaluatorSHA256")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -256,6 +303,8 @@ enum ProxySwitchTestRunner {
         testShadowrocketSplitProtectedVerdict()
         testShadowrocketGlobalProxyUnprotectedVerdict()
         testShadowrocketAutoConfigAndXingyunGuard()
+        testUpdateEvaluatorComparison()
+        testUpdateEvaluatorSHA256()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }

@@ -16,6 +16,7 @@ swiftc \
   "${ROOT}/Sources/Models.swift" \
   "${ROOT}/Sources/SystemProbe.swift" \
   "${ROOT}/Sources/SwitchEngine.swift" \
+  "${ROOT}/Sources/UpdateManager.swift" \
   "${ROOT}/Tests/ProxySwitchTests.swift" \
   -o "${OUT_BIN}"
 

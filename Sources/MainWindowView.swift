@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MainWindowView: View {
     @ObservedObject var engine: SwitchEngine
+    @ObservedObject var updater: UpdateManager
     @State private var showAllApps = false
 
     private var pinnedStatuses: [RuntimeAppStatus] {
@@ -207,6 +208,96 @@ struct MainWindowView: View {
 
     @ViewBuilder
     private var alertBanners: some View {
+        if let release = updater.availableRelease, !updater.bannerDismissed {
+            HStack(spacing: 12) {
+                Circle().fill(EgoTheme.blue5).frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("发现新版本 v\(release.version) (\(release.buildCommit))")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(EgoTheme.text0)
+                    Text("点击一键下载并自动校验 SHA-256 与签名，完成后原地替换并重启。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(EgoTheme.text2)
+                }
+                Spacer()
+                Button("立即更新并重启") {
+                    updater.downloadAndInstall(dryRun: engine.dryRunMode)
+                }
+                .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                .disabled(updater.isBusy)
+
+                Button("稍后") {
+                    updater.dismissAvailableBanner()
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+            }
+            .padding(12)
+            .background(EgoTheme.blue5.opacity(0.08))
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.blue5.opacity(0.35), lineWidth: 1))
+        } else if case .downloading(let progress, let label) = updater.state {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在下载 \(label)… \(Int((progress * 100).rounded()))%")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(EgoTheme.text0)
+                    Spacer()
+                }
+                ProgressView(value: progress)
+                    .tint(EgoTheme.blue5)
+            }
+            .padding(12)
+            .background(EgoTheme.blue5.opacity(0.08))
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.blue5.opacity(0.35), lineWidth: 1))
+        } else if case .installing(let label) = updater.state {
+            HStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("正在校验 SHA-256 与代码签名并替换 \(label)…")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(EgoTheme.text0)
+                    Text("校验通过后将自动退出并在 1 秒内重新启动新版本。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(EgoTheme.text2)
+                }
+                Spacer()
+            }
+            .padding(12)
+            .background(EgoTheme.blue5.opacity(0.08))
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.blue5.opacity(0.35), lineWidth: 1))
+        } else if case .error(let msg) = updater.state {
+            HStack(spacing: 12) {
+                Circle().fill(EgoTheme.amber).frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("更新未能完成")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(EgoTheme.text0)
+                    Text(msg)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(EgoTheme.text2)
+                }
+                Spacer()
+                Button("重试检查") {
+                    updater.checkForUpdates(manual: true)
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+
+                Button("打开 Releases") {
+                    updater.openReleasePage()
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+            }
+            .padding(12)
+            .background(EgoTheme.amber.opacity(0.10))
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.amber.opacity(0.45), lineWidth: 1))
+        }
+
         if !conflictApps.isEmpty {
             HStack(spacing: 12) {
                 Circle().fill(EgoTheme.red).frame(width: 9, height: 9)
@@ -263,6 +354,7 @@ struct MainWindowView: View {
             VStack(alignment: .leading, spacing: 14) {
                 pinnedSection
                 allInstalledSection
+                autoUpdateSection
             }
             .frame(maxWidth: .infinity)
 
@@ -359,6 +451,92 @@ struct MainWindowView: View {
                 .clipShape(EgoTheme.cardShape(10))
                 .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
             }
+        }
+    }
+
+    private var autoUpdateSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("软件自动更新")
+                    .font(.system(size: 14, weight: .semibold))
+                    .fontWidth(.expanded)
+                    .foregroundColor(EgoTheme.blue8)
+                Spacer()
+                Text(updater.localVersionLabel)
+                    .font(.system(size: 11))
+                    .foregroundColor(EgoTheme.text3)
+                    .lineLimit(1)
+            }
+
+            let statusColor: Color = {
+                switch updater.state {
+                case .available, .downloading, .installing:
+                    return EgoTheme.blue5
+                case .upToDate:
+                    return EgoTheme.greenDark
+                case .error:
+                    return EgoTheme.red
+                case .idle, .checking:
+                    return EgoTheme.text2
+                }
+            }()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle(isOn: $updater.autoCheckEnabled) {
+                            Text("启动及每 6 小时自动检查 GitHub Releases 更新")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(EgoTheme.text1)
+                        }
+                        .toggleStyle(.checkbox)
+
+                        Text(updater.statusSummaryText)
+                            .font(.system(size: 11))
+                            .foregroundColor(statusColor)
+                            .lineLimit(2)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 8) {
+                        if updater.availableRelease != nil {
+                            Button("一键更新并重启") {
+                                updater.downloadAndInstall(dryRun: engine.dryRunMode)
+                            }
+                            .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                            .disabled(updater.isBusy)
+
+                            Button("更新说明") {
+                                updater.openReleasePage()
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                        } else {
+                            Button("检查更新") {
+                                updater.checkForUpdates(manual: true)
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                            .disabled(updater.isBusy)
+
+                            Button("Releases") {
+                                updater.openReleasePage()
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                        }
+                    }
+                }
+
+                if case .downloading(let progress, _) = updater.state {
+                    ProgressView(value: progress)
+                        .tint(EgoTheme.blue5)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(EgoTheme.surface1)
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
         }
     }
 

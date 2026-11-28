@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MenuBarPopoverView: View {
     @ObservedObject var engine: SwitchEngine
+    @ObservedObject var updater: UpdateManager
     let onOpenMainWindow: () -> Void
     let onQuitApp: () -> Void
 
@@ -102,6 +103,59 @@ struct MenuBarPopoverView: View {
                     Text("⚠️ 非星云状态下检测到 Claude 进程运行中，请打开控制台处理。")
                         .font(.system(size: 11))
                         .foregroundColor(EgoTheme.red)
+                }
+
+                if let release = updater.availableRelease {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("有新版本 v\(release.version) (\(release.buildCommit))")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(EgoTheme.blue8)
+                            Text("自动校验 SHA-256 并原地更新")
+                                .font(.system(size: 10))
+                                .foregroundColor(EgoTheme.text2)
+                        }
+                        Spacer()
+                        Button("更新") {
+                            updater.downloadAndInstall(dryRun: engine.dryRunMode)
+                        }
+                        .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                        .disabled(updater.isBusy)
+                    }
+                    .padding(8)
+                    .background(EgoTheme.blue5.opacity(0.08))
+                    .clipShape(EgoTheme.cardShape(8))
+                    .overlay(EgoTheme.cardShape(8).strokeBorder(EgoTheme.blue5.opacity(0.30), lineWidth: 1))
+                } else if case .downloading = updater.state {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(updater.statusSummaryText)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(EgoTheme.blue5)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(EgoTheme.blue5.opacity(0.08))
+                    .clipShape(EgoTheme.cardShape(8))
+                    .overlay(EgoTheme.cardShape(8).strokeBorder(EgoTheme.blue5.opacity(0.25), lineWidth: 1))
+                } else if case .installing = updater.state {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(updater.statusSummaryText)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(EgoTheme.blue5)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(EgoTheme.blue5.opacity(0.08))
+                    .clipShape(EgoTheme.cardShape(8))
+                    .overlay(EgoTheme.cardShape(8).strokeBorder(EgoTheme.blue5.opacity(0.25), lineWidth: 1))
                 }
 
                 // Footer actions
