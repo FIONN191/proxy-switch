@@ -87,6 +87,9 @@ proxy-switch/
 │   ├── status.sh
 │   ├── uninstall.sh
 │   └── check-switch.sh
+├── shadowrocket/                # Shadowrocket 防串 IP 模块与配置
+│   ├── block-claude-anthropic.sgmodule
+│   └── global-proxy-block-claude.conf
 └── docs/
     ├── images/                  # README 界面预览截图
     └── superpowers/specs/
@@ -140,6 +143,21 @@ bash pf-killswitch/check-switch.sh
 # 需要彻底卸载回滚 pf 规则时
 sudo bash pf-killswitch/uninstall.sh
 ```
+
+### 3. Shadowrocket（小火箭）防串 IP 模块
+
+> ⚠️ **关键前提**：Shadowrocket 首页的 **「全局路由」必须设为「配置 (Config)」**。如果设成「代理 (Proxy)」，小火箭会直接跳过所有分流规则！
+
+- **推荐导入模块（`.sgmodule`，叠加在原有分流配置上，订阅自动更新也不会覆盖）**：
+  ```text
+  https://raw.githubusercontent.com/FIONN191/proxy-switch/main/shadowrocket/block-claude-anthropic.sgmodule
+  ```
+- **如需“除局域网外全走代理、唯独屏蔽 Claude”的替代配置（`.conf`）**：
+  ```text
+  https://raw.githubusercontent.com/FIONN191/proxy-switch/main/shadowrocket/global-proxy-block-claude.conf
+  ```
+
+导入方式：打开 Shadowrocket → 「配置」→ 「模块」（或右上角 `+`）→ 粘贴链接导入并启用，同时确认首页 **全局路由 = 配置**。
 
 ---
 
