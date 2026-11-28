@@ -139,6 +139,113 @@ func testClaudeSafetyGateAndDryRun() {
     print("PASS: testClaudeSafetyGateAndDryRun")
 }
 
+@MainActor
+func testShadowrocketSplitProtectedVerdict() {
+    let apps = makeSampleApps()
+    let snap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["com.liguangming.Shadowrocket": [300]],
+        processRecords: [],
+        connectedVpnServices: ["Shadowrocket"],
+        utunInterfaces: [UtunInterfaceInfo(name: "utun5", ipv4: "198.18.0.1", isUp: true)],
+        systemProxy: SystemProxyState(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, httpHost: "", httpPort: 0, socksHost: "", socksPort: 0),
+        dnsServers: ["198.18.0.2"],
+        anthropicSockets: [],
+        protection: ProtectionLayerStatus(
+            pfAnchorInstalled: true,
+            clashVergeRejectCount: 10,
+            flClashRejectCount: 10,
+            shadowrocket: ShadowrocketStatus(routingMethod: "Config", currentRuleFile: "split.conf", claudeModuleRejectCount: 8)
+        ),
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    expect(snap.verdict == .generalProtected, "Shadowrocket Config + 8 rules must be .generalProtected, got \(snap.verdict)")
+    print("PASS: testShadowrocketSplitProtectedVerdict")
+}
+
+@MainActor
+func testShadowrocketGlobalProxyUnprotectedVerdict() {
+    let apps = makeSampleApps()
+    let snap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["com.liguangming.Shadowrocket": [300]],
+        processRecords: [],
+        connectedVpnServices: ["Shadowrocket"],
+        utunInterfaces: [],
+        systemProxy: SystemProxyState(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, httpHost: "", httpPort: 0, socksHost: "", socksPort: 0),
+        dnsServers: ["223.5.5.5"],
+        anthropicSockets: [],
+        protection: ProtectionLayerStatus(
+            pfAnchorInstalled: true,
+            clashVergeRejectCount: 10,
+            flClashRejectCount: 10,
+            shadowrocket: ShadowrocketStatus(routingMethod: "Proxy", currentRuleFile: "split.conf", claudeModuleRejectCount: 8)
+        ),
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    expect(snap.verdict == .generalUnprotected, "Shadowrocket Proxy mode must be .generalUnprotected, got \(snap.verdict)")
+    print("PASS: testShadowrocketGlobalProxyUnprotectedVerdict")
+}
+
+@MainActor
+func testShadowrocketAutoConfigAndXingyunGuard() {
+    let apps = makeSampleApps()
+    let sr = apps.first { $0.id == "shadowrocket" }!
+
+    // 1) Guard: when xingyun is active, activateShadowrocketInApp() must refuse and do ZERO actions
+    let mockExecGuard = MockSystemExecutor()
+    let xingyunActiveSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["com.locklayertech.astral-win": [100]],
+        processRecords: [ProcessRecord(pid: 101, comm: "astral-tun", fullCommand: "/usr/local/bin/astral-tun")],
+        connectedVpnServices: [],
+        utunInterfaces: [UtunInterfaceInfo(name: "utun4", ipv4: "172.18.0.1", isUp: true)],
+        systemProxy: SystemProxyState(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, httpHost: "", httpPort: 0, socksHost: "", socksPort: 0),
+        dnsServers: ["172.18.0.2"],
+        anthropicSockets: [],
+        protection: ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10),
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    let engineGuard = SwitchEngine(installedApps: apps, executor: mockExecGuard, snapshotProvider: { _, _ in xingyunActiveSnap }, startPolling: false)
+    engineGuard.activateShadowrocketInApp()
+    expect(mockExecGuard.actions.isEmpty, "activateShadowrocketInApp must NOT open URL while xingyun is active")
+
+    // 2) Switching to Shadowrocket from clean state configures Config + module BEFORE launch
+    let mockExecSwitch = MockSystemExecutor()
+    let cleanSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: [:],
+        processRecords: [],
+        connectedVpnServices: [],
+        utunInterfaces: [],
+        systemProxy: SystemProxyState(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, httpHost: "", httpPort: 0, socksHost: "", socksPort: 0),
+        dnsServers: ["192.168.1.1"],
+        anthropicSockets: [],
+        protection: ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10),
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    let engineSwitch = SwitchEngine(installedApps: apps, executor: mockExecSwitch, snapshotProvider: { _, _ in cleanSnap }, startPolling: false)
+    engineSwitch.dryRunMode = false
+    engineSwitch.autoConfigureShadowrocketSplit = true
+    engineSwitch.requestSwitch(to: sr)
+
+    let deadline = Date().addingTimeInterval(3.0)
+    while engineSwitch.isSwitching && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+    expect(!engineSwitch.isSwitching, "Switch to Shadowrocket should finish within 3s")
+    expect(mockExecSwitch.actions == [.configureShadowrocket, .launch(sr.appPath)], "Expected configureShadowrocket before launch, got \(mockExecSwitch.actions)")
+    print("PASS: testShadowrocketAutoConfigAndXingyunGuard")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -146,6 +253,9 @@ enum ProxySwitchTestRunner {
         testConflictDetection()
         testDormantHelpersAndIdleAntifyNoFalseConflict()
         testClaudeSafetyGateAndDryRun()
+        testShadowrocketSplitProtectedVerdict()
+        testShadowrocketGlobalProxyUnprotectedVerdict()
+        testShadowrocketAutoConfigAndXingyunGuard()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }

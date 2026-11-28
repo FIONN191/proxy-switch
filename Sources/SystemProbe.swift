@@ -160,6 +160,25 @@ enum SnapshotEvaluator {
                     headline = "\(activeProfile.name) 运行中 · 拦截规则不足 10 条（当前 \(rejectCount) 条）"
                     detail = "请核对全局 REJECT 规则是否被意外覆盖。"
                 }
+            } else if activeProfile.id == "shadowrocket" {
+                let sr = input.protection.shadowrocket
+                if claudeRunning {
+                    verdict = .attention
+                    headline = "Shadowrocket 运行中且检测到 Claude 相关进程未退出"
+                    detail = "请立刻退出 Claude 与 Token Monitor；如需使用 Claude 请切回星云加速器。"
+                } else if sr.isProtected {
+                    verdict = .generalProtected
+                    headline = "Shadowrocket 运行中 · 国内外分流 + 已屏蔽 Claude (\(sr.claudeModuleRejectCount)/8)"
+                    detail = "当前处于「配置 (Config)」分流模式且已启用防 Claude 规则，可安全走其他节点。"
+                } else if !sr.isSplitRouting {
+                    verdict = .generalUnprotected
+                    headline = "Shadowrocket 当前为 \(sr.routingMethod) 模式（未启用国内外分流与拦截规则）"
+                    detail = "请在 ProxySwitch 中点击「预设小火箭分流」或在小火箭首页将全局路由改为「配置 (Config)」。"
+                } else {
+                    verdict = .generalUnprotected
+                    headline = "Shadowrocket 已启用分流，但防 Claude 模块未完整激活（\(sr.claudeModuleRejectCount)/8）"
+                    detail = "请点击右侧「小火箭内激活模块」或在 Shadowrocket 模块页开启 Block Claude 模块。"
+                }
             } else {
                 if claudeRunning {
                     verdict = .attention
@@ -439,12 +458,63 @@ enum SystemProbe {
 
         let flDb = "\(home)/Library/Application Support/com.follow.clash/database.sqlite"
         let flCount = queryFlClashRejectCount(dbPath: flDb)
+        let srStatus = readShadowrocketStatus()
 
         return ProtectionLayerStatus(
             pfAnchorInstalled: pfInstalled,
             clashVergeRejectCount: cvCount,
-            flClashRejectCount: flCount
+            flClashRejectCount: flCount,
+            shadowrocket: srStatus
         )
+    }
+
+    static func readShadowrocketStatus() -> ShadowrocketStatus {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let groupPlist = "\(home)/Library/Group Containers/group.com.liguangming.Shadowrocket/Library/Preferences/group.com.liguangming.Shadowrocket.plist"
+        var routing = "Unknown"
+        var ruleFile = ""
+        if let data = fm.contents(atPath: groupPlist),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+            if let r = plist["group.com.liguangming.GlobalRoutingMethod"] as? String {
+                routing = r
+            }
+            if let raw = plist["group.com.liguangming.CurrentRuleFileName"] as? String {
+                ruleFile = raw.replacingOccurrences(of: #"--?\d+\.db$"#, with: "", options: .regularExpression)
+                    .replacingOccurrences(of: #"\.db$"#, with: "", options: .regularExpression)
+            }
+        }
+
+        let modulesDir = "\(home)/Library/Containers/com.liguangming.Shadowrocket/Data/Documents/Modules"
+        var maxModuleCount = 0
+        if let entries = try? fm.contentsOfDirectory(atPath: modulesDir) {
+            for entry in entries where entry.hasSuffix(".sgmodule") || entry.hasSuffix(".module") {
+                let path = "\(modulesDir)/\(entry)"
+                if let txt = try? String(contentsOfFile: path, encoding: .utf8) {
+                    maxModuleCount = max(maxModuleCount, countShadowrocketRejectRules(in: txt))
+                }
+            }
+        }
+
+        return ShadowrocketStatus(
+            routingMethod: routing,
+            currentRuleFile: ruleFile,
+            claudeModuleRejectCount: maxModuleCount
+        )
+    }
+
+    private static func countShadowrocketRejectRules(in text: String) -> Int {
+        let keywords = [
+            "anthropic.com,REJECT",
+            "claude.ai,REJECT",
+            "claude.com,REJECT",
+            "claudeusercontent.com,REJECT",
+            "clau.de,REJECT",
+            "160.79.104.0/21,REJECT",
+            "153.61.224.0/22,REJECT",
+            "2607:6bc0::/48,REJECT",
+        ]
+        return keywords.filter { text.contains($0) }.count
     }
 
     private static func countRejectRules(in text: String) -> Int {

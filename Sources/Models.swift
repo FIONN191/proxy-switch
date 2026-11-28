@@ -105,10 +105,58 @@ struct AnthropicSocketInfo: Codable, Equatable, Identifiable {
     let isDirectPhysical: Bool
 }
 
+struct ShadowrocketStatus: Codable, Equatable {
+    let routingMethod: String
+    let currentRuleFile: String
+    let claudeModuleRejectCount: Int
+
+    var isSplitRouting: Bool {
+        routingMethod.lowercased() == "config"
+    }
+
+    var isProtected: Bool {
+        isSplitRouting && claudeModuleRejectCount >= 8
+    }
+
+    static let empty = ShadowrocketStatus(routingMethod: "Unknown", currentRuleFile: "", claudeModuleRejectCount: 0)
+}
+
+enum ShadowrocketAssets {
+    static let moduleRemoteURL = "https://raw.githubusercontent.com/FIONN191/proxy-switch/main/shadowrocket/block-claude-anthropic.sgmodule"
+    static let moduleFileName = "block-claude-anthropic.sgmodule"
+    static let moduleContent = """
+    #!name=Block Claude & Anthropic (Anti-Ban)
+    #!desc=使用 Shadowrocket 走其他 IP 时，本地 REJECT 拦截全部 Anthropic / Claude 流量，防止串 IP 封号。需在 Shadowrocket 首页将「全局路由」设为「配置 (Config)」。
+
+    [Rule]
+    DOMAIN-SUFFIX,anthropic.com,REJECT
+    DOMAIN-SUFFIX,claude.ai,REJECT
+    DOMAIN-SUFFIX,claude.com,REJECT
+    DOMAIN-SUFFIX,claudeusercontent.com,REJECT
+    DOMAIN-SUFFIX,clau.de,REJECT
+    IP-CIDR,160.79.104.0/21,REJECT,no-resolve
+    IP-CIDR,153.61.224.0/22,REJECT,no-resolve
+    IP-CIDR6,2607:6bc0::/48,REJECT,no-resolve
+    """
+}
+
 struct ProtectionLayerStatus: Codable, Equatable {
     let pfAnchorInstalled: Bool
     let clashVergeRejectCount: Int
     let flClashRejectCount: Int
+    let shadowrocket: ShadowrocketStatus
+
+    init(
+        pfAnchorInstalled: Bool,
+        clashVergeRejectCount: Int,
+        flClashRejectCount: Int,
+        shadowrocket: ShadowrocketStatus = .empty
+    ) {
+        self.pfAnchorInstalled = pfAnchorInstalled
+        self.clashVergeRejectCount = clashVergeRejectCount
+        self.flClashRejectCount = flClashRejectCount
+        self.shadowrocket = shadowrocket
+    }
 }
 
 struct RuntimeAppStatus: Codable, Equatable, Identifiable {

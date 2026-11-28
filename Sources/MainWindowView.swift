@@ -145,11 +145,13 @@ struct MainWindowView: View {
                 dotColor: engine.snapshot.dirtySystemProxyWithXingyun ? EgoTheme.red : (engine.snapshot.systemProxy.anyEnabled ? EgoTheme.amber : EgoTheme.green)
             )
             dividerV
+            let sr = engine.snapshot.protection.shadowrocket
+            let srLabel = sr.isProtected ? "SR✓" : "SR(\(sr.routingMethod))"
             telemetryCell(
                 title: "三层防封护盾",
                 value: engine.snapshot.protection.pfAnchorInstalled ? "pf 物理拦截 已装" : "pf 未安装",
-                sub: "ClashVerge \(engine.snapshot.protection.clashVergeRejectCount)/10 · FlClash \(engine.snapshot.protection.flClashRejectCount)/10",
-                dotColor: (engine.snapshot.protection.pfAnchorInstalled && engine.snapshot.protection.clashVergeRejectCount >= 10 && engine.snapshot.protection.flClashRejectCount >= 10)
+                sub: "CV \(engine.snapshot.protection.clashVergeRejectCount)/10 · Fl \(engine.snapshot.protection.flClashRejectCount)/10 · \(srLabel)",
+                dotColor: (engine.snapshot.protection.pfAnchorInstalled && engine.snapshot.protection.clashVergeRejectCount >= 10 && engine.snapshot.protection.flClashRejectCount >= 10 && sr.isProtected)
                     ? EgoTheme.green : EgoTheme.amber
             )
             dividerV
@@ -293,6 +295,7 @@ struct MainWindowView: View {
                         status: status,
                         isPinned: true,
                         ignoreIdleAntify: engine.ignoreIdleAntify,
+                        shadowrocket: engine.snapshot.protection.shadowrocket,
                         isSwitching: engine.isSwitching,
                         onSwitch: { engine.requestSwitch(to: status.profile) },
                         onTogglePin: { engine.togglePin(status.profile.id) }
@@ -345,6 +348,7 @@ struct MainWindowView: View {
                             status: status,
                             isPinned: false,
                             ignoreIdleAntify: engine.ignoreIdleAntify,
+                            shadowrocket: engine.snapshot.protection.shadowrocket,
                             isSwitching: engine.isSwitching,
                             onSwitch: { engine.requestSwitch(to: status.profile) },
                             onTogglePin: { engine.togglePin(status.profile.id) }
@@ -399,6 +403,34 @@ struct MainWindowView: View {
                                         .foregroundColor(EgoTheme.text3)
                                 }
                             }
+                        }
+                    }
+
+                    Divider().background(EgoTheme.hairline)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle(isOn: $engine.autoConfigureShadowrocketSplit) {
+                            Text("切小火箭自动设「国内外分流 + 防Claude」")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(EgoTheme.text1)
+                        }
+                        .toggleStyle(.checkbox)
+
+                        let sr = engine.snapshot.protection.shadowrocket
+                        Text("小火箭：路由 \(sr.routingMethod) · 模块 \(sr.claudeModuleRejectCount)/8")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(sr.isProtected ? EgoTheme.greenDark : EgoTheme.amber)
+
+                        HStack(spacing: 8) {
+                            Button("预设小火箭分流") {
+                                engine.prepareShadowrocketOffline()
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+
+                            Button("激活模块") {
+                                engine.activateShadowrocketInApp()
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
                         }
                     }
 
@@ -499,6 +531,7 @@ struct ProxyRowView: View {
     let status: RuntimeAppStatus
     let isPinned: Bool
     let ignoreIdleAntify: Bool
+    let shadowrocket: ShadowrocketStatus
     let isSwitching: Bool
     let onSwitch: () -> Void
     let onTogglePin: () -> Void
@@ -507,7 +540,17 @@ struct ProxyRowView: View {
         status.isEffectiveActive(ignoreIdleAntify: ignoreIdleAntify)
     }
 
+    private var roleBadgeText: String {
+        if status.profile.id == "shadowrocket" {
+            return shadowrocket.isProtected ? "国内外分流 · 已屏蔽 Claude" : "需配分流 / 防Claude模块"
+        }
+        return status.profile.role.rawValue
+    }
+
     private var roleColor: Color {
+        if status.profile.id == "shadowrocket" {
+            return shadowrocket.isProtected ? EgoTheme.blue5 : EgoTheme.amber
+        }
         switch status.profile.role {
         case .claudeDedicated: return EgoTheme.green
         case .generalBlocked: return EgoTheme.blue5
@@ -533,7 +576,7 @@ struct ProxyRowView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(EgoTheme.text0)
 
-                    EgoStatusChip(text: status.profile.role.rawValue, color: roleColor)
+                    EgoStatusChip(text: roleBadgeText, color: roleColor)
 
                     if status.profile.id == "antify" && status.isIdleDirect && status.isRunningAny {
                         EgoStatusChip(text: "空转未接管", color: EgoTheme.text3)
@@ -591,6 +634,14 @@ struct ProxyRowView: View {
         }
         if status.vpnConnected {
             parts.append("macOS VPN 已连接")
+        }
+        if status.profile.id == "shadowrocket" {
+            let srSummary = "路由: \(shadowrocket.routingMethod) · 模块: \(shadowrocket.claudeModuleRejectCount)/8"
+            if parts.isEmpty {
+                return srSummary + (shadowrocket.currentRuleFile.isEmpty ? "" : " · \(shadowrocket.currentRuleFile)")
+            }
+            parts.append(srSummary)
+            return parts.joined(separator: " · ")
         }
         if parts.isEmpty {
             return status.profile.tunHint.map { "待命（接管 \($0)）" } ?? "未运行"

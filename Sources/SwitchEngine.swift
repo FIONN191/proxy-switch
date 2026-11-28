@@ -8,6 +8,8 @@ protocol SystemActionExecutor {
     func stopNetworkService(named serviceName: String)
     func launchApp(at appPath: String) -> Bool
     func clearWifiSystemProxy() -> Bool
+    func configureShadowrocketOfflineSplitAndModule() -> Bool
+    func openURLString(_ urlString: String) -> Bool
 }
 
 final class LiveSystemExecutor: SystemActionExecutor {
@@ -58,6 +60,40 @@ final class LiveSystemExecutor: SystemActionExecutor {
         }
         return true
     }
+
+    func configureShadowrocketOfflineSplitAndModule() -> Bool {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let groupContainer = "\(home)/Library/Group Containers/group.com.liguangming.Shadowrocket"
+        let groupPlist = "\(groupContainer)/Library/Preferences/group.com.liguangming.Shadowrocket.plist"
+        guard fm.fileExists(atPath: groupContainer) else { return false }
+
+        let defaultsProc = Process()
+        defaultsProc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        defaultsProc.arguments = ["write", groupPlist, "group.com.liguangming.GlobalRoutingMethod", "-string", "Config"]
+        do {
+            try defaultsProc.run()
+            defaultsProc.waitUntilExit()
+        } catch {
+            return false
+        }
+        guard defaultsProc.terminationStatus == 0 else { return false }
+
+        let modulesDir = "\(home)/Library/Containers/com.liguangming.Shadowrocket/Data/Documents/Modules"
+        do {
+            try fm.createDirectory(atPath: modulesDir, withIntermediateDirectories: true)
+            let modulePath = "\(modulesDir)/\(ShadowrocketAssets.moduleFileName)"
+            try ShadowrocketAssets.moduleContent.write(toFile: modulePath, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func openURLString(_ urlString: String) -> Bool {
+        guard let url = URL(string: urlString) else { return false }
+        return NSWorkspace.shared.open(url)
+    }
 }
 
 final class MockSystemExecutor: SystemActionExecutor {
@@ -67,6 +103,8 @@ final class MockSystemExecutor: SystemActionExecutor {
         case stopNc(String)
         case launch(String)
         case clearProxy
+        case configureShadowrocket
+        case openURL(String)
     }
 
     var actions: [RecordedAction] = []
@@ -93,6 +131,16 @@ final class MockSystemExecutor: SystemActionExecutor {
         actions.append(.clearProxy)
         return true
     }
+
+    func configureShadowrocketOfflineSplitAndModule() -> Bool {
+        actions.append(.configureShadowrocket)
+        return true
+    }
+
+    func openURLString(_ urlString: String) -> Bool {
+        actions.append(.openURL(urlString))
+        return true
+    }
 }
 
 @MainActor
@@ -115,6 +163,12 @@ final class SwitchEngine: ObservableObject {
         didSet {
             UserDefaults.standard.set(ignoreIdleAntify, forKey: "ProxySwitch.ignoreIdleAntify")
             refreshNow()
+        }
+    }
+
+    @Published var autoConfigureShadowrocketSplit: Bool {
+        didSet {
+            UserDefaults.standard.set(autoConfigureShadowrocketSplit, forKey: "ProxySwitch.autoConfigureShadowrocketSplit")
         }
     }
 
@@ -147,6 +201,14 @@ final class SwitchEngine: ObservableObject {
             ignoreIdle = true
         }
         self.ignoreIdleAntify = ignoreIdle
+
+        let autoSr: Bool
+        if UserDefaults.standard.object(forKey: "ProxySwitch.autoConfigureShadowrocketSplit") != nil {
+            autoSr = UserDefaults.standard.bool(forKey: "ProxySwitch.autoConfigureShadowrocketSplit")
+        } else {
+            autoSr = true
+        }
+        self.autoConfigureShadowrocketSplit = autoSr
         self.snapshot = snapshotProvider(installedApps, ignoreIdle)
         appendLog(.info, "监控已启动，检测到 \(installedApps.count) 个已安装代理软件。")
 
@@ -228,6 +290,40 @@ final class SwitchEngine: ObservableObject {
         refreshNow()
     }
 
+    func prepareShadowrocketOffline() {
+        if dryRunMode {
+            appendLog(.info, "[演练模式] 将离线把 Shadowrocket 全局路由设为 Config（国内外分流），并写入 block-claude-anthropic.sgmodule（不启动 Shadowrocket）。")
+            return
+        }
+        let ok = executor.configureShadowrocketOfflineSplitAndModule()
+        appendLog(
+            ok ? .ok : .error,
+            ok ? "已离线设置 Shadowrocket 为「配置 (Config) 国内外分流」，并写入防 Claude 模块。" : "预设 Shadowrocket 配置失败，请确认本机已初始化过小火箭目录。"
+        )
+        refreshNow()
+    }
+
+    func activateShadowrocketInApp() {
+        let xingyunRunning = snapshot.appStatuses.first(where: { $0.profile.id == "xingyun" })?.isEffectiveActive(ignoreIdleAntify: ignoreIdleAntify) ?? false
+        if xingyunRunning {
+            appendLog(.warn, "已拦截唤起小火箭：星云加速器仍在运行中。请先通过上方「切换至此」切到 Shadowrocket 后，再在客户端内激活模块。")
+            return
+        }
+        let encoded = ShadowrocketAssets.moduleRemoteURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ShadowrocketAssets.moduleRemoteURL
+        let routeURL = "shadowrocket://route/config"
+        let installURL = "shadowrocket://install?module=\(encoded)"
+        if dryRunMode {
+            appendLog(.info, "[演练模式] 将唤起 URL Scheme：\(routeURL) 与 \(installURL)")
+            return
+        }
+        let ok1 = executor.openURLString(routeURL)
+        let ok2 = executor.openURLString(installURL)
+        appendLog(
+            (ok1 && ok2) ? .ok : .warn,
+            (ok1 && ok2) ? "已唤起 Shadowrocket 切换为「配置」路由并请求导入防 Claude 模块，请在小火箭弹窗中确认启用。" : "唤起 Shadowrocket URL Scheme 部分失败，请手动打开小火箭导入模块。"
+        )
+    }
+
     func performSwitch(to target: ProxyAppProfile?, quitClaudeFirst: Bool) {
         isSwitching = true
         let targetName = target?.name ?? "纯直连（断开所有代理）"
@@ -242,6 +338,7 @@ final class SwitchEngine: ObservableObject {
         switchingStatusText = "正在安全切换到 \(targetName)..."
         let apps = installedApps
         let ignoreIdle = ignoreIdleAntify
+        let autoSr = autoConfigureShadowrocketSplit
         let exec = executor
         let provider = snapshotProvider
 
@@ -326,6 +423,15 @@ final class SwitchEngine: ObservableObject {
 
             // Step 4: Launch target app (if not pure direct)
             if let target = target {
+                if target.id == "shadowrocket" && autoSr {
+                    await self.updateStatus("第 4/4 步：预设小火箭国内外分流 + 防 Claude 模块...")
+                    let presetOk = exec.configureShadowrocketOfflineSplitAndModule()
+                    await self.logOnMain(
+                        presetOk ? .ok : .warn,
+                        presetOk ? "已预设 Shadowrocket 为「国内外分流 (Config)」并写入防 Claude 模块。" : "Shadowrocket 离线预设未成功，启动后请手动切为「配置」路由。"
+                    )
+                }
+
                 await self.updateStatus("第 4/4 步：启动「\(target.name)」并体检...")
                 let launched = exec.launchApp(at: target.appPath)
                 await self.logOnMain(launched ? .ok : .error, launched ? "已启动「\(target.name)」。" : "启动「\(target.name)」失败。")
@@ -348,6 +454,15 @@ final class SwitchEngine: ObservableObject {
                     currentSnap = provider(apps, ignoreIdle)
                     let cnt = target.id == "clash-verge" ? currentSnap.protection.clashVergeRejectCount : currentSnap.protection.flClashRejectCount
                     await self.logOnMain(cnt >= 10 ? .ok : .warn, "已切换至「\(target.name)」，当前 Claude 屏蔽规则：\(cnt) 条 REJECT。")
+                } else if launched && target.id == "shadowrocket" {
+                    currentSnap = provider(apps, ignoreIdle)
+                    let sr = currentSnap.protection.shadowrocket
+                    await self.logOnMain(
+                        sr.isProtected ? .ok : .warn,
+                        sr.isProtected
+                            ? "Shadowrocket 已设为国内外分流且防 Claude 模块就绪（\(sr.claudeModuleRejectCount)/8）。如首次导入需启用，请点右侧「小火箭内激活模块」。"
+                            : "Shadowrocket 已启动（路由=\(sr.routingMethod)，模块=\(sr.claudeModuleRejectCount)/8），请点右侧「小火箭内激活模块」确保生效。"
+                    )
                 }
             } else {
                 currentSnap = provider(apps, ignoreIdle)
@@ -376,6 +491,9 @@ final class SwitchEngine: ObservableObject {
         appendLog(.info, "[演练模式 2/4] 将优雅退出其它运行中的代理：\(others.isEmpty ? "无" : others.joined(separator: "、"))。")
         appendLog(.info, "[演练模式 3/4] 将等待旧核心与 utun 释放，并校验系统代理全为 0。")
         if let target = target {
+            if target.id == "shadowrocket" && autoConfigureShadowrocketSplit {
+                appendLog(.info, "[演练模式 4/4-预处理] 将离线设置 Shadowrocket 路由为 Config（国内外分流）并写入防 Claude 模块。")
+            }
             appendLog(.ok, "[演练模式 4/4] 将启动「\(target.name)」并核验切后护盾状态。")
         } else {
             appendLog(.ok, "[演练模式 4/4] 将进入纯直连状态。")

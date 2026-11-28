@@ -152,7 +152,12 @@ private func makeSanitizedDemoEngine() -> SwitchEngine {
         protection: ProtectionLayerStatus(
             pfAnchorInstalled: true,
             clashVergeRejectCount: 10,
-            flClashRejectCount: 10
+            flClashRejectCount: 10,
+            shadowrocket: ShadowrocketStatus(
+                routingMethod: "Config",
+                currentRuleFile: "防止 DNS+WEBRTC 泄露.conf",
+                claudeModuleRejectCount: 8
+            )
         ),
         antifyIsIdle: true,
         ignoreIdleAntify: true
