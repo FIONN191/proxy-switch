@@ -51,7 +51,16 @@ struct MenuBarPopoverView: View {
             VStack(alignment: .leading, spacing: 10) {
                 // Quick telemetry strip
                 VStack(alignment: .leading, spacing: 4) {
-                    miniRow("TUN / DNS", engine.snapshot.utun4Up ? "utun4 · 172.18.0.2" : (engine.snapshot.utunInterfaces.first?.name ?? "无活跃 utun"))
+                    let miniTunText: String = {
+                        if let tun = engine.snapshot.xingyunTunInterface {
+                            return "\(tun.name) · 172.18.0.2"
+                        }
+                        if let first = engine.snapshot.activeIPv4UtunInterfaces.first {
+                            return "\(first.name) (\(first.ipv4 ?? ""))"
+                        }
+                        return "无活跃代理 TUN"
+                    }()
+                    miniRow("TUN / DNS", miniTunText)
                     miniRow("系统代理", engine.snapshot.systemProxy.summaryText)
                     miniRow("Claude 进程", engine.snapshot.claudeProcessSummary)
                 }

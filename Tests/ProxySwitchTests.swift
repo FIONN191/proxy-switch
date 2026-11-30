@@ -293,6 +293,52 @@ func testUpdateEvaluatorSHA256() {
     print("PASS: testUpdateEvaluatorSHA256")
 }
 
+func testDynamicXingyunUtunDetection() {
+    let apps = makeSampleApps()
+    let baseUtuns: [UtunInterfaceInfo] = (0...5).map { UtunInterfaceInfo(name: "utun\($0)", ipv4: nil, isUp: true) }
+
+    // 1) Link-local utun0..utun5 + Xingyun on utun6 (172.18.0.1) -> .claudeSafe
+    let dynamicSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["com.locklayertech.astral-win": [1915]],
+        processRecords: [ProcessRecord(pid: 2401, comm: "astral-tun", fullCommand: "/usr/local/bin/astral-tun")],
+        connectedVpnServices: [],
+        utunInterfaces: baseUtuns + [UtunInterfaceInfo(name: "utun6", ipv4: "172.18.0.1", isUp: true)],
+        systemProxy: SystemProxyState(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, httpHost: "", httpPort: 0, socksHost: "", socksPort: 0),
+        dnsServers: ["172.18.0.2"],
+        anthropicSockets: [],
+        protection: ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10),
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    expect(dynamicSnap.verdict == .claudeSafe, "Xingyun on utun6 must be .claudeSafe, got \(dynamicSnap.verdict)")
+    expect(dynamicSnap.xingyunTunUp, "xingyunTunUp must be true for utun6 (172.18.0.1)")
+    expect(dynamicSnap.xingyunTunInterface?.name == "utun6", "Expected utun6, got \(String(describing: dynamicSnap.xingyunTunInterface?.name))")
+    expect(dynamicSnap.detailMessage.contains("utun6 (172.18.0.1)"), "Expected detailMessage to mention utun6 (172.18.0.1)")
+    expect(dynamicSnap.activeIPv4UtunInterfaces.count == 1, "Only IPv4 TUN interfaces should be counted as active proxy TUNs")
+
+    // 2) Only link-local utun0..utun5 without 172.18.x -> .attention
+    let missingTunSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["com.locklayertech.astral-win": [1915]],
+        processRecords: [ProcessRecord(pid: 2401, comm: "astral-tun", fullCommand: "/usr/local/bin/astral-tun")],
+        connectedVpnServices: [],
+        utunInterfaces: baseUtuns,
+        systemProxy: SystemProxyState(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, httpHost: "", httpPort: 0, socksHost: "", socksPort: 0),
+        dnsServers: ["172.18.0.2"],
+        anthropicSockets: [],
+        protection: ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10),
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    expect(missingTunSnap.verdict == .attention, "Missing 172.18.x TUN must still report .attention")
+    expect(!missingTunSnap.xingyunTunUp, "xingyunTunUp must be false when no utun carries 172.18.x")
+    expect(missingTunSnap.activeIPv4UtunInterfaces.isEmpty, "Link-local utuns must not appear in activeIPv4UtunInterfaces")
+    print("PASS: testDynamicXingyunUtunDetection")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -305,6 +351,7 @@ enum ProxySwitchTestRunner {
         testShadowrocketAutoConfigAndXingyunGuard()
         testUpdateEvaluatorComparison()
         testUpdateEvaluatorSHA256()
+        testDynamicXingyunUtunDetection()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }

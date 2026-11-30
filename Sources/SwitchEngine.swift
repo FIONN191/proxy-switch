@@ -381,7 +381,7 @@ final class SwitchEngine: ObservableObject {
                 }
             }
 
-            // Step 3: Wait up to 10s for core processes, utun4 (when leaving xingyun), and system proxy to clear
+            // Step 3: Wait up to 10s for core processes, xingyun TUN (when leaving xingyun), and system proxy to clear
             await self.updateStatus("第 3/4 步：等待 TUN 释放与系统代理归零...")
             var cleared = false
             for _ in 0..<20 {
@@ -391,8 +391,8 @@ final class SwitchEngine: ObservableObject {
                     $0.profile.id != target?.id && $0.isEffectiveActive(ignoreIdleAntify: ignoreIdle)
                 }
                 let leavingXingyun = (target?.id != "xingyun")
-                let utun4StillBusy = leavingXingyun && currentSnap.utun4Up
-                if !stillActiveOthers && !utun4StillBusy && !currentSnap.systemProxy.anyEnabled {
+                let xingyunTunStillBusy = leavingXingyun && currentSnap.xingyunTunUp
+                if !stillActiveOthers && !xingyunTunStillBusy && !currentSnap.systemProxy.anyEnabled {
                     cleared = true
                     break
                 }
@@ -440,15 +440,16 @@ final class SwitchEngine: ObservableObject {
                     for _ in 0..<30 {
                         try? await Task.sleep(nanoseconds: 500_000_000)
                         currentSnap = provider(apps, ignoreIdle)
-                        if currentSnap.utun4Up && currentSnap.xingyunDnsReady && !currentSnap.systemProxy.anyEnabled {
+                        if currentSnap.xingyunTunUp && currentSnap.xingyunDnsReady && !currentSnap.systemProxy.anyEnabled {
                             break
                         }
                     }
+                    let tunLabel = currentSnap.xingyunTunInterface.map { "\($0.name) (\($0.ipv4 ?? "172.18.0.1"))" } ?? "星云 TUN (172.18.0.1)"
                     await self.logOnMain(
-                        (currentSnap.utun4Up && currentSnap.xingyunDnsReady) ? .ok : .warn,
-                        (currentSnap.utun4Up && currentSnap.xingyunDnsReady)
-                            ? "星云 utun4 (172.18.0.1) 与 DNS (172.18.0.2) 已就绪，可安全启动 Claude。"
-                            : "星云窗口已打开，请确认节点已连接（utun4 暂未就绪）。"
+                        (currentSnap.xingyunTunUp && currentSnap.xingyunDnsReady) ? .ok : .warn,
+                        (currentSnap.xingyunTunUp && currentSnap.xingyunDnsReady)
+                            ? "星云 \(tunLabel) 与 DNS (172.18.0.2) 已就绪，可安全启动 Claude。"
+                            : "星云窗口已打开，请确认节点已连接（星云 TUN 暂未就绪）。"
                     )
                 } else if launched && target.role == .generalBlocked {
                     currentSnap = provider(apps, ignoreIdle)

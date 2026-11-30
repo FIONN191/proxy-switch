@@ -91,5 +91,10 @@ if [[ -f "${TOKEN_FILE}" ]]; then
   echo "=== PF 引用 Token ==="
   echo "Token file: ${TOKEN_FILE} (token=$(/bin/cat "${TOKEN_FILE}"))"
 fi
-echo "=== 当前 utun4 状态（确认星云未被断开） ==="
-/sbin/ifconfig utun4 2>/dev/null | /usr/bin/head -n 4 || echo "utun4 当前未启用"
+echo "=== 当前星云 TUN 状态（确认星云未被断开） ==="
+XINGYUN_UTUN="$(/sbin/ifconfig | /usr/bin/awk '/^utun[0-9]+:/{iface=$1; sub(":","",iface)} /inet 172\.18\.0\.1/{print iface; exit}')"
+if [[ -n "${XINGYUN_UTUN}" ]]; then
+  /sbin/ifconfig "${XINGYUN_UTUN}" 2>/dev/null | /usr/bin/head -n 4
+else
+  echo "星云 TUN (172.18.0.1) 当前未启用"
+fi

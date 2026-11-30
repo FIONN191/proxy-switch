@@ -209,8 +209,17 @@ struct NetworkSnapshot: Codable, Equatable {
     let headline: String
     let detailMessage: String
 
-    var utun4Up: Bool {
-        utunInterfaces.contains { $0.name == "utun4" && $0.isUp && $0.ipv4 == "172.18.0.1" }
+    var xingyunTunInterface: UtunInterfaceInfo? {
+        utunInterfaces.first { $0.name.hasPrefix("utun") && $0.isUp && $0.ipv4 == "172.18.0.1" }
+            ?? utunInterfaces.first { $0.name.hasPrefix("utun") && $0.isUp && ($0.ipv4?.hasPrefix("172.18.") == true) }
+    }
+
+    var xingyunTunUp: Bool {
+        xingyunTunInterface != nil
+    }
+
+    var activeIPv4UtunInterfaces: [UtunInterfaceInfo] {
+        utunInterfaces.filter { $0.isUp && ($0.ipv4?.isEmpty == false) }
     }
 
     var xingyunDnsReady: Bool {
@@ -264,7 +273,7 @@ enum ProxyCatalog {
             bundleId: "com.locklayertech.astral-win",
             processNames: ["星云加速器"],
             coreProcessNames: ["astral-tun"],
-            tunHint: "utun4",
+            tunHint: "星云 TUN",
             ncServiceName: nil,
             role: .claudeDedicated,
             defaultPinned: true,

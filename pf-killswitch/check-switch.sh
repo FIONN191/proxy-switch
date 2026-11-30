@@ -44,19 +44,20 @@ SYS_PROXY_ON=0
 if [[ "${HTTP_EN:-0}" == "1" || "${HTTPS_EN:-0}" == "1" || "${SOCKS_EN:-0}" == "1" || "${PAC_EN:-0}" == "1" ]]; then
   SYS_PROXY_ON=1
   if [[ "${ANY_XINGYUN}" -eq 1 ]]; then
-    echo "  [红灯] 警告：星云运行时检测到系统代理开启，可能绕过 utun4！"
+    echo "  [红灯] 警告：星云运行时检测到系统代理开启，可能绕过星云 TUN！"
   fi
 fi
 
-# 3. utun4 & DNS
+# 3. 星云 TUN (utun* -> 172.18.0.1) & DNS
 echo ""
-echo "[3] 星云 TUN (utun4) 与系统 DNS："
-UTUN4_OK=0
-if /sbin/ifconfig utun4 2>/dev/null | /usr/bin/grep -q '172\.18\.0\.1'; then
-  UTUN4_OK=1
-  echo "  - utun4: UP (172.18.0.1)"
+echo "[3] 星云 TUN 与系统 DNS："
+XINGYUN_UTUN="$(/sbin/ifconfig | /usr/bin/awk '/^utun[0-9]+:/{iface=$1; sub(":","",iface)} /inet 172\.18\.0\.1/{print iface; exit}')"
+XINGYUN_TUN_OK=0
+if [[ -n "${XINGYUN_UTUN}" ]]; then
+  XINGYUN_TUN_OK=1
+  echo "  - ${XINGYUN_UTUN}: UP (172.18.0.1)"
 else
-  echo "  - utun4: 未就绪或不存在"
+  echo "  - 星云 TUN (172.18.0.1): 未就绪或不存在"
 fi
 DNS_SERVERS="$(/usr/sbin/scutil --dns | /usr/bin/awk '/nameserver\[/{print $3}' | /usr/bin/sort -u | /usr/bin/tr '\n' ' ')"
 echo "  - 当前 DNS: ${DNS_SERVERS:-未知}"
@@ -130,10 +131,10 @@ echo ""
 echo "============================================================"
 echo "  切换判断结论"
 echo "============================================================"
-if [[ "${ANY_XINGYUN}" -eq 1 && "${UTUN4_OK}" -eq 1 && "${DNS_OK}" -eq 1 && "${ANY_CLASH}" -eq 0 && "${SYS_PROXY_ON}" -eq 0 && "${EN0_LEAK}" -eq 0 ]]; then
+if [[ "${ANY_XINGYUN}" -eq 1 && "${XINGYUN_TUN_OK}" -eq 1 && "${DNS_OK}" -eq 1 && "${ANY_CLASH}" -eq 0 && "${SYS_PROXY_ON}" -eq 0 && "${EN0_LEAK}" -eq 0 ]]; then
   echo "  ▶ 切回星云后开 Claude：【绿灯安全】可以正常使用 Claude（建议若刚从断线恢复，仍重启一下旧的 claude/Desktop）。"
 else
-  echo "  ▶ 切回星云后开 Claude：【暂不可开 Claude】请先处理以上异常（退 Clash、关系统代理、等 utun4+172.18.0.2 就绪、清掉直连残留）。"
+  echo "  ▶ 切回星云后开 Claude：【暂不可开 Claude】请先处理以上异常（退 Clash、关系统代理、等星云 TUN+172.18.0.2 就绪、清掉直连残留）。"
 fi
 
 NEED_QUIT=()

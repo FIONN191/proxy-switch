@@ -128,15 +128,23 @@ struct MainWindowView: View {
 
     private var telemetryStrip: some View {
         HStack(spacing: 0) {
+            let activeUtunSummary: String = {
+                if let tun = engine.snapshot.xingyunTunInterface {
+                    return "\(tun.name) (\(tun.ipv4 ?? "172.18.0.1"))"
+                }
+                let active = engine.snapshot.activeIPv4UtunInterfaces
+                if active.isEmpty {
+                    return "无活跃代理 TUN"
+                }
+                return active.map { "\($0.name) (\($0.ipv4 ?? ""))" }.joined(separator: ", ")
+            }()
             telemetryCell(
                 title: "TUN / 虚拟网卡",
-                value: engine.snapshot.utun4Up
-                    ? "utun4 (172.18.0.1)"
-                    : (engine.snapshot.utunInterfaces.isEmpty
-                        ? "无活跃 utun"
-                        : engine.snapshot.utunInterfaces.map { "\($0.name)\($0.ipv4.map { " (\($0))" } ?? "")" }.joined(separator: ", ")),
+                value: activeUtunSummary,
                 sub: "DNS: \(engine.snapshot.dnsServers.isEmpty ? "默认" : engine.snapshot.dnsServers.joined(separator: ", "))",
-                dotColor: engine.snapshot.utun4Up ? EgoTheme.green : (engine.snapshot.activeAppId != nil ? EgoTheme.blue5 : EgoTheme.text3)
+                dotColor: engine.snapshot.xingyunTunUp
+                    ? EgoTheme.green
+                    : ((!engine.snapshot.activeIPv4UtunInterfaces.isEmpty || engine.snapshot.activeAppId != nil) ? EgoTheme.blue5 : EgoTheme.text3)
             )
             dividerV
             telemetryCell(
@@ -330,7 +338,7 @@ struct MainWindowView: View {
                     Text("检测到残留系统代理：\(engine.snapshot.systemProxy.summaryText)")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(EgoTheme.text0)
-                    Text("这可能让浏览器或桌面端绕过星云 utun4，建议一键清零 Wi-Fi 系统代理。")
+                    Text("这可能让浏览器或桌面端绕过星云 TUN，建议一键清零 Wi-Fi 系统代理。")
                         .font(.system(size: 11.5))
                         .foregroundColor(EgoTheme.text2)
                 }

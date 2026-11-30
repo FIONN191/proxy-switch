@@ -103,7 +103,11 @@ enum SnapshotEvaluator {
         tokenMonitorPids = Array(Set(tokenMonitorPids)).sorted()
 
         let directLeakCount = input.anthropicSockets.filter { $0.isDirectPhysical }.count
-        let utun4Up = input.utunInterfaces.contains { $0.name == "utun4" && $0.isUp && $0.ipv4 == "172.18.0.1" }
+        let xingyunTun = input.utunInterfaces.first { $0.name.hasPrefix("utun") && $0.isUp && $0.ipv4 == "172.18.0.1" }
+            ?? input.utunInterfaces.first { $0.name.hasPrefix("utun") && $0.isUp && ($0.ipv4?.hasPrefix("172.18.") == true) }
+        let xingyunTunUp = xingyunTun != nil
+        let xingyunTunName = xingyunTun?.name ?? "utun*"
+        let xingyunTunIP = xingyunTun?.ipv4 ?? "172.18.0.1"
         let xingyunDnsReady = input.dnsServers.contains("172.18.0.2")
         let xingyunRunning = activeIds.contains("xingyun")
         let dirtyProxyWithXingyun = xingyunRunning && input.systemProxy.anyEnabled
@@ -129,16 +133,16 @@ enum SnapshotEvaluator {
         } else if dirtyProxyWithXingyun {
             verdict = .attention
             headline = "警告：星云运行时存在残留系统代理"
-            detail = "当前系统代理处于开启状态（\(input.systemProxy.summaryText)），可能导致桌面端或浏览器绕过 utun4。"
+            detail = "当前系统代理处于开启状态（\(input.systemProxy.summaryText)），可能导致桌面端或浏览器绕过星云 TUN（\(xingyunTunName)）。"
         } else if activeAppId == "xingyun" {
-            if utun4Up && xingyunDnsReady {
+            if xingyunTunUp && xingyunDnsReady {
                 verdict = .claudeSafe
                 headline = "星云加速器已就绪 · Claude 安全可用"
-                detail = "utun4 (172.18.0.1) 与系统 DNS (172.18.0.2) 正常接管，系统代理已关闭。"
+                detail = "\(xingyunTunName) (\(xingyunTunIP)) 与系统 DNS (172.18.0.2) 正常接管，系统代理已关闭。"
             } else {
                 verdict = .attention
                 headline = "星云已启动，但 TUN 尚未就绪"
-                detail = "正在等待 astral-tun 拉起 utun4 (172.18.0.1) 与系统 DNS (172.18.0.2)，请暂勿启动 Claude。"
+                detail = "正在等待 astral-tun 拉起星云 TUN (172.18.0.1) 与系统 DNS (172.18.0.2)，请暂勿启动 Claude。"
             }
         } else if let activeId = activeAppId,
                   let activeProfile = appStatuses.first(where: { $0.profile.id == activeId })?.profile {
