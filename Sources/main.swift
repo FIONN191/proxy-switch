@@ -7,10 +7,12 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var engine: SwitchEngine!
     private var updater: UpdateManager!
+    private var xingyunAutoStart: XingyunAutoStartManager!
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var mainWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
+    private let isLoginLaunch = CommandLine.arguments.contains("--login-launch")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -20,12 +22,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updater.onLog = { [weak engine] level, msg in
             engine?.appendLog(level, msg)
         }
+        xingyunAutoStart = XingyunAutoStartManager(startObserving: true)
+        xingyunAutoStart.onLog = { [weak engine] level, msg in
+            engine?.appendLog(level, msg)
+        }
+        engine.onXingyunLaunchedReadyForAutoConnect = { [weak self] in
+            guard let self,
+                  self.xingyunAutoStart.autoStartAndConnectEnabled,
+                  self.xingyunAutoStart.accessibilityGranted else { return }
+            let ignoreIdle = self.engine.ignoreIdleAntify
+            self.xingyunAutoStart.performAutoConnect(
+                trigger: "切换星云",
+                dryRun: false,
+                waitForNetwork: false,
+                snapshotProvider: {
+                    SystemProbe.collect(installedApps: ProxyCatalog.installedApps(), ignoreIdleAntify: ignoreIdle)
+                }
+            )
+        }
+
         setupStatusItem()
         setupMainWindow()
         bindStatusTitle()
 
-        mainWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if !isLoginLaunch {
+            mainWindow?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        if isLoginLaunch && xingyunAutoStart.autoStartAndConnectEnabled {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard let self, self.xingyunAutoStart.autoStartAndConnectEnabled else { return }
+                let ignoreIdle = self.engine.ignoreIdleAntify
+                self.xingyunAutoStart.performAutoConnect(
+                    trigger: "开机自启",
+                    dryRun: false,
+                    waitForNetwork: true,
+                    snapshotProvider: {
+                        SystemProbe.collect(installedApps: ProxyCatalog.installedApps(), ignoreIdleAntify: ignoreIdle)
+                    }
+                )
+            }
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        xingyunAutoStart?.refreshStatus()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -65,7 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func setupMainWindow() {
-        let rootView = MainWindowView(engine: engine, updater: updater)
+        let rootView = MainWindowView(engine: engine, updater: updater, xingyunAutoStart: xingyunAutoStart)
         let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
@@ -269,6 +312,7 @@ if args.contains("--dump-snapshot") {
             startAutoCheck: false,
             localBuild: LocalBuildInfo(version: "1.0.0", buildCommit: "main", buildTime: "")
         )
+        let demoAutoStart = XingyunAutoStartManager.makeSanitizedPreview()
         let clashVerge = engine.installedApps.first(where: { $0.id == "clash-verge" })
             ?? ProxyCatalog.allApps.first(where: { $0.id == "clash-verge" })
         let gate = ClaudeGatePrompt(
@@ -279,7 +323,7 @@ if args.contains("--dump-snapshot") {
         )
 
         let ok1 = renderSwiftUIViewToPNG(
-            MainWindowView(engine: engine, updater: demoUpdater),
+            MainWindowView(engine: engine, updater: demoUpdater, xingyunAutoStart: demoAutoStart),
             width: 960,
             fixedHeight: 680,
             outFile: outDir.appendingPathComponent("desktop-console.png")

@@ -173,6 +173,7 @@ final class SwitchEngine: ObservableObject {
     }
 
     let installedApps: [ProxyAppProfile]
+    var onXingyunLaunchedReadyForAutoConnect: (() -> Void)?
     private let executor: SystemActionExecutor
     private let snapshotProvider: ([ProxyAppProfile], Bool) -> NetworkSnapshot
     private var timer: Timer?
@@ -437,7 +438,14 @@ final class SwitchEngine: ObservableObject {
                 await self.logOnMain(launched ? .ok : .error, launched ? "已启动「\(target.name)」。" : "启动「\(target.name)」失败。")
 
                 if launched && target.id == "xingyun" {
-                    for _ in 0..<30 {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    currentSnap = provider(apps, ignoreIdle)
+                    if !currentSnap.xingyunTunUp {
+                        await MainActor.run {
+                            self.onXingyunLaunchedReadyForAutoConnect?()
+                        }
+                    }
+                    for _ in 0..<40 {
                         try? await Task.sleep(nanoseconds: 500_000_000)
                         currentSnap = provider(apps, ignoreIdle)
                         if currentSnap.xingyunTunUp && currentSnap.xingyunDnsReady && !currentSnap.systemProxy.anyEnabled {

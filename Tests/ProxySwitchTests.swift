@@ -339,6 +339,108 @@ func testDynamicXingyunUtunDetection() {
     print("PASS: testDynamicXingyunUtunDetection")
 }
 
+func testXingyunLaunchAgentPlistAndPath() {
+    let appPath = "/Applications/ProxySwitch.app"
+    let xml = XingyunAutoConnectEvaluator.renderLaunchAgentPlist(appPath: appPath)
+    expect(xml.contains("<string>io.github.fionn191.proxyswitch</string>"), "LaunchAgent label must match")
+    expect(xml.contains("<string>--login-launch</string>"), "LaunchAgent must pass --login-launch arg")
+    expect(xml.contains("<key>RunAtLoad</key>\n  <true/>"), "LaunchAgent must set RunAtLoad = true")
+    expect(xml.contains("<string>Aqua</string>"), "LaunchAgent must target Aqua session")
+
+    let escaped = XingyunAutoConnectEvaluator.renderLaunchAgentPlist(appPath: "/tmp/App & <Test>.app")
+    expect(escaped.contains("/tmp/App &amp; &lt;Test&gt;.app"), "App path in plist must be XML escaped")
+
+    let dmgBundle = URL(fileURLWithPath: "/Volumes/ProxySwitch/ProxySwitch.app")
+    let resolved = XingyunAutoConnectEvaluator.resolveInstallAppPath(runningBundleURL: dmgBundle)
+    expect(resolved == "/Applications/ProxySwitch.app", "DMG mounted bundle must resolve to /Applications/ProxySwitch.app")
+
+    let customHome = URL(fileURLWithPath: "/tmp/test-home")
+    let launchURL = XingyunAutoConnectEvaluator.launchAgentURL(homeDirectory: customHome)
+    expect(launchURL.path == "/tmp/test-home/Library/LaunchAgents/io.github.fionn191.proxyswitch.plist", "Unexpected LaunchAgent path: \(launchURL.path)")
+    print("PASS: testXingyunLaunchAgentPlistAndPath")
+}
+
+func testXingyunAutoConnectSafetyGuards() {
+    let apps = makeSampleApps()
+    let protection = ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10)
+    let cleanProxy = SystemProxyState(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, httpHost: "", httpPort: 0, socksHost: "", socksPort: 0)
+
+    // 1. Already connected -> .alreadyConnected (never toggle/disconnect!)
+    let connectedSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["com.locklayertech.astral-win": [100]],
+        processRecords: [ProcessRecord(pid: 101, comm: "astral-tun", fullCommand: "/usr/local/bin/astral-tun")],
+        connectedVpnServices: [],
+        utunInterfaces: [UtunInterfaceInfo(name: "utun6", ipv4: "172.18.0.1", isUp: true)],
+        systemProxy: cleanProxy,
+        dnsServers: ["172.18.0.2"],
+        anthropicSockets: [],
+        protection: protection,
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    expect(XingyunAutoConnectEvaluator.shouldTriggerAutoConnect(snapshot: connectedSnap) == .alreadyConnected(tunName: "utun6"), "Must skip when already connected")
+
+    // 2. Other proxy active -> .skipConflict
+    let conflictSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["io.github.clash-verge-rev.clash-verge-rev": [200]],
+        processRecords: [ProcessRecord(pid: 201, comm: "verge-mihomo", fullCommand: "verge-mihomo")],
+        connectedVpnServices: [],
+        utunInterfaces: [],
+        systemProxy: cleanProxy,
+        dnsServers: ["192.168.1.1"],
+        anthropicSockets: [],
+        protection: protection,
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    expect(XingyunAutoConnectEvaluator.shouldTriggerAutoConnect(snapshot: conflictSnap) == .skipConflict(otherAppNames: ["Clash Verge"]), "Must skip when Clash Verge is running")
+
+    // 3. astral-tun already spawning without TUN yet -> .skipAlreadyConnecting
+    let connectingSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["com.locklayertech.astral-win": [100]],
+        processRecords: [ProcessRecord(pid: 101, comm: "astral-tun", fullCommand: "/usr/local/bin/astral-tun")],
+        connectedVpnServices: [],
+        utunInterfaces: [],
+        systemProxy: cleanProxy,
+        dnsServers: ["192.168.1.1"],
+        anthropicSockets: [],
+        protection: protection,
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    expect(XingyunAutoConnectEvaluator.shouldTriggerAutoConnect(snapshot: connectingSnap) == .skipAlreadyConnecting, "Must skip duplicate click while astral-tun is starting")
+
+    // 4. Disconnected & idle -> .proceed
+    let idleSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["com.locklayertech.astral-win": [100]],
+        processRecords: [],
+        connectedVpnServices: [],
+        utunInterfaces: [],
+        systemProxy: cleanProxy,
+        dnsServers: ["192.168.1.1"],
+        anthropicSockets: [],
+        protection: protection,
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    expect(XingyunAutoConnectEvaluator.shouldTriggerAutoConnect(snapshot: idleSnap) == .proceed, "Should proceed when clean & disconnected")
+
+    // 5. Text guard & center math
+    expect(XingyunAutoConnectEvaluator.indicatesAlreadyConnected(texts: ["Node Selection", "Status: Connected"]), "Must recognize Connected text")
+    expect(!XingyunAutoConnectEvaluator.indicatesAlreadyConnected(texts: ["Status: Disconnected", "未连接"]), "Must not treat Disconnected as Connected")
+    let pt = XingyunAutoConnectEvaluator.computeConnectButtonPoint(windowBounds: CGRect(x: 100, y: 200, width: 312, height: 576))
+    expect(abs(pt.x - 256.0) < 0.01 && abs(pt.y - 516.8) < 0.01, "Connect center point math mismatch: \(pt)")
+    print("PASS: testXingyunAutoConnectSafetyGuards")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -352,6 +454,8 @@ enum ProxySwitchTestRunner {
         testUpdateEvaluatorComparison()
         testUpdateEvaluatorSHA256()
         testDynamicXingyunUtunDetection()
+        testXingyunLaunchAgentPlistAndPath()
+        testXingyunAutoConnectSafetyGuards()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }

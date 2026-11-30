@@ -11,12 +11,14 @@ swiftc \
   -O \
   -target arm64-apple-macosx14.0 \
   -framework AppKit \
+  -framework ApplicationServices \
   -framework Foundation \
   -lsqlite3 \
   "${ROOT}/Sources/Models.swift" \
   "${ROOT}/Sources/SystemProbe.swift" \
   "${ROOT}/Sources/SwitchEngine.swift" \
   "${ROOT}/Sources/UpdateManager.swift" \
+  "${ROOT}/Sources/XingyunAutoStartManager.swift" \
   "${ROOT}/Tests/ProxySwitchTests.swift" \
   -o "${OUT_BIN}"
 

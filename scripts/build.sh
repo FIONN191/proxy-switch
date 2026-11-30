@@ -33,12 +33,14 @@ swiftc \
   -target arm64-apple-macosx14.0 \
   -framework SwiftUI \
   -framework AppKit \
+  -framework ApplicationServices \
   -framework Foundation \
   -lsqlite3 \
   "${ROOT}/Sources/Models.swift" \
   "${ROOT}/Sources/SystemProbe.swift" \
   "${ROOT}/Sources/SwitchEngine.swift" \
   "${ROOT}/Sources/UpdateManager.swift" \
+  "${ROOT}/Sources/XingyunAutoStartManager.swift" \
   "${ROOT}/Sources/EgoTheme.swift" \
   "${ROOT}/Sources/MainWindowView.swift" \
   "${ROOT}/Sources/MenuBarPopoverView.swift" \

@@ -4,6 +4,7 @@ import SwiftUI
 struct MainWindowView: View {
     @ObservedObject var engine: SwitchEngine
     @ObservedObject var updater: UpdateManager
+    @ObservedObject var xingyunAutoStart: XingyunAutoStartManager
     @State private var showAllApps = false
 
     private var pinnedStatuses: [RuntimeAppStatus] {
@@ -22,12 +23,12 @@ struct MainWindowView: View {
         VStack(spacing: 0) {
             heroHeader
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
                     telemetryStrip
                     alertBanners
                     mainColumns
                 }
-                .padding(18)
+                .padding(14)
             }
             .background(EgoTheme.pageBg)
         }
@@ -359,9 +360,10 @@ struct MainWindowView: View {
 
     private var mainColumns: some View {
         HStack(alignment: .top, spacing: 14) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
                 pinnedSection
                 allInstalledSection
+                xingyunAutoStartSection
                 autoUpdateSection
             }
             .frame(maxWidth: .infinity)
@@ -462,8 +464,94 @@ struct MainWindowView: View {
         }
     }
 
+    private var xingyunAutoStartSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("星云开机自启 & 自动连接")
+                    .font(.system(size: 14, weight: .semibold))
+                    .fontWidth(.expanded)
+                    .foregroundColor(EgoTheme.blue8)
+                Spacer()
+                let badgeText: String = {
+                    if !xingyunAutoStart.accessibilityGranted {
+                        return "待授权辅助功能"
+                    }
+                    if xingyunAutoStart.autoStartAndConnectEnabled {
+                        return xingyunAutoStart.launchAgentInstalled ? "LaunchAgent 已装 · 已授权" : "自启待修复"
+                    }
+                    return "未开启开机自启"
+                }()
+                Text(badgeText)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(
+                        !xingyunAutoStart.accessibilityGranted
+                            ? EgoTheme.amber
+                            : (xingyunAutoStart.autoStartAndConnectEnabled && xingyunAutoStart.launchAgentInstalled ? EgoTheme.greenDark : EgoTheme.text3)
+                    )
+                    .lineLimit(1)
+            }
+
+            let statusColor: Color = {
+                if xingyunAutoStart.isConnecting { return EgoTheme.blue5 }
+                if !xingyunAutoStart.accessibilityGranted { return EgoTheme.amber }
+                if xingyunAutoStart.autoStartAndConnectEnabled && xingyunAutoStart.launchAgentInstalled {
+                    return EgoTheme.greenDark
+                }
+                return EgoTheme.text2
+            }()
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle(isOn: $xingyunAutoStart.autoStartAndConnectEnabled) {
+                        Text("开机自动启动并连接星云（切回星云时亦自动点连接）")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(EgoTheme.text1)
+                    }
+                    .toggleStyle(.checkbox)
+
+                    Text(xingyunAutoStart.statusDetail)
+                        .font(.system(size: 11))
+                        .foregroundColor(statusColor)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 8) {
+                    if !xingyunAutoStart.accessibilityGranted {
+                        Button("授权辅助功能") {
+                            xingyunAutoStart.requestAccessibilityPermission()
+                        }
+                        .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                    }
+
+                    Button(xingyunAutoStart.isConnecting ? "连接中…" : "立即自动连接") {
+                        let ignoreIdle = engine.ignoreIdleAntify
+                        let dryRun = engine.dryRunMode
+                        xingyunAutoStart.performAutoConnect(
+                            trigger: "手动连接",
+                            dryRun: dryRun,
+                            waitForNetwork: false,
+                            snapshotProvider: {
+                                SystemProbe.collect(installedApps: ProxyCatalog.installedApps(), ignoreIdleAntify: ignoreIdle)
+                            }
+                        )
+                    }
+                    .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                    .disabled(xingyunAutoStart.isConnecting)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(EgoTheme.surface1)
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+        }
+    }
+
     private var autoUpdateSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
                 Text("软件自动更新")
                     .font(.system(size: 14, weight: .semibold))
