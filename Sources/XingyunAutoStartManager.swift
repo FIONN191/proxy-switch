@@ -22,6 +22,13 @@ enum XingyunAutoConnectEvaluator {
             .appendingPathComponent("\(launchAgentLabel).plist")
     }
 
+    nonisolated static func autostartLogURL(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        homeDirectory
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Logs", isDirectory: true)
+            .appendingPathComponent("ProxySwitch-autostart.log")
+    }
+
     static func resolveInstallAppPath(runningBundleURL: URL, fileManager: FileManager = .default) -> String {
         let preferred = "/Applications/ProxySwitch.app"
         if fileManager.fileExists(atPath: preferred) {
@@ -84,14 +91,52 @@ enum XingyunAutoConnectEvaluator {
         )
     }
 
+    nonisolated static func isOnscreenXingyunMainWindow(
+        owner: String,
+        layer: Int,
+        isOnscreen: Bool,
+        bounds: CGRect
+    ) -> Bool {
+        owner == "星云加速器"
+            && layer == 0
+            && isOnscreen
+            && bounds.width >= 260
+            && bounds.width <= 440
+            && bounds.height >= 480
+    }
+
+    nonisolated static func isConnectButtonCandidateFrame(_ frame: CGRect, in windowBounds: CGRect) -> Bool {
+        let centerY = windowBounds.origin.y + windowBounds.height * 0.55
+        return frame.width >= 75
+            && frame.width <= 220
+            && frame.height >= 75
+            && frame.height <= 220
+            && abs(frame.midX - windowBounds.midX) <= 65
+            && abs(frame.midY - centerY) <= 95
+    }
+
     static func indicatesAlreadyConnected(texts: [String]) -> Bool {
         for raw in texts {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !trimmed.isEmpty else { continue }
-            if trimmed.contains("disconnected") || trimmed.contains("not connected") || trimmed.contains("未连接") {
+            if trimmed.contains("disconnected") || trimmed.contains("not connected") || trimmed.contains("未连接") || trimmed.contains("已断开") {
                 continue
             }
-            if trimmed == "connected" || trimmed == "已连接" || trimmed.contains("status: connected") {
+            if trimmed == "connected" || trimmed == "已连接" || trimmed.contains("status: connected") || trimmed.contains("- 已连接") {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func indicatesConnecting(texts: [String]) -> Bool {
+        for raw in texts {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.contains("disconnected") || trimmed.contains("not connected") || trimmed.contains("未连接") || trimmed.contains("已断开") {
+                continue
+            }
+            if trimmed.contains("正在连接") || trimmed.contains("正在重连") || trimmed.contains("connecting") || trimmed.contains("reconnecting") {
                 return true
             }
         }
@@ -125,6 +170,7 @@ final class XingyunAutoStartManager: ObservableObject {
     @Published private(set) var statusDetail: String = ""
 
     var onLog: ((SwitchLogEntry.Level, String) -> Void)?
+    var onAccessibilityBlockedAtLogin: (() -> Void)?
 
     private let isPreviewMode: Bool
     private let userDefaults: UserDefaults
@@ -164,7 +210,7 @@ final class XingyunAutoStartManager: ObservableObject {
             statusDetail = "正在自动唤醒星云并执行安全连接…"
         } else if !accessibilityGranted {
             statusDetail = autoStartAndConnectEnabled
-                ? "开机自启已启用，但需先授予「辅助功能」权限才能自动点击连接"
+                ? "自启已开，但当前版本签名需在「辅助功能」先移除再重加 ProxySwitch"
                 : "需授予「辅助功能」权限以支持自动点击星云连接按钮"
         } else if autoStartAndConnectEnabled {
             statusDetail = launchAgentInstalled
@@ -187,8 +233,10 @@ final class XingyunAutoStartManager: ObservableObject {
                 let xml = XingyunAutoConnectEvaluator.renderLaunchAgentPlist(appPath: appPath)
                 try xml.write(to: plistURL, atomically: true, encoding: .utf8)
                 onLog?(.ok, "已启用星云开机自启并写入 LaunchAgent（将在下次登录时自动拉起）。")
+                Self.appendFileLog("LaunchAgent enabled for appPath=\(appPath)")
             } catch {
                 onLog?(.error, "写入 LaunchAgent 失败：\(error.localizedDescription)")
+                Self.appendFileLog("LaunchAgent write error: \(error.localizedDescription)")
             }
         } else {
             if fm.fileExists(atPath: plistURL.path) {
@@ -200,6 +248,7 @@ final class XingyunAutoStartManager: ObservableObject {
                 ["bootout", "gui/\(uid)/\(XingyunAutoConnectEvaluator.launchAgentLabel)"]
             )
             onLog?(.info, "已关闭星云开机自启并清理 LaunchAgent。")
+            Self.appendFileLog("LaunchAgent disabled and removed")
         }
         refreshStatus()
     }
@@ -211,8 +260,21 @@ final class XingyunAutoStartManager: ObservableObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
-        onLog?(.info, "已打开系统「隐私与安全性 → 辅助功能」，勾选 ProxySwitch 后切回窗口即可生效。")
+        onLog?(.info, "已打开系统「辅助功能」授权页面；若此前授权过旧版，请选中 ProxySwitch 点「-」移除再点「+」重新添加。")
         refreshStatus()
+    }
+
+    func openAutostartLog() {
+        guard !isPreviewMode else { return }
+        let logURL = XingyunAutoConnectEvaluator.autostartLogURL()
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            NSWorkspace.shared.open(logURL)
+        } else {
+            let dir = logURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            Self.appendFileLog("Autostart log initialized")
+            NSWorkspace.shared.open(logURL)
+        }
     }
 
     func performAutoConnect(
@@ -222,19 +284,26 @@ final class XingyunAutoStartManager: ObservableObject {
         snapshotProvider: @escaping @Sendable () -> NetworkSnapshot
     ) {
         guard !isPreviewMode, !isConnecting else { return }
+        Self.appendFileLog("[\(trigger)] performAutoConnect invoked (dryRun=\(dryRun), waitForNetwork=\(waitForNetwork))")
 
         let initialDecision = XingyunAutoConnectEvaluator.shouldTriggerAutoConnect(snapshot: snapshotProvider())
         switch initialDecision {
         case .alreadyConnected(let tunName):
-            onLog?(.ok, "[\(trigger)] 星云已处于连接状态（\(tunName) · 172.18.0.1），跳过点击。")
+            let msg = "[\(trigger)] 星云已处于连接状态（\(tunName) · 172.18.0.1），跳过点击。"
+            onLog?(.ok, msg)
+            Self.appendFileLog(msg)
             refreshStatus()
             return
         case .skipConflict(let others):
-            onLog?(.warn, "[\(trigger)] 检测到其它代理运行中（\(others.joined(separator: "、"))），已跳过自动连接星云以防冲突。")
+            let msg = "[\(trigger)] 检测到其它代理运行中（\(others.joined(separator: "、"))），已跳过自动连接星云以防冲突。"
+            onLog?(.warn, msg)
+            Self.appendFileLog(msg)
             refreshStatus()
             return
         case .skipAlreadyConnecting:
-            onLog?(.info, "[\(trigger)] 检测到 astral-tun 正在启动连接，跳过重复点击。")
+            let msg = "[\(trigger)] 检测到 astral-tun 正在启动连接，跳过重复点击。"
+            onLog?(.info, msg)
+            Self.appendFileLog(msg)
             refreshStatus()
             return
         case .proceed:
@@ -243,13 +312,16 @@ final class XingyunAutoStartManager: ObservableObject {
 
         if dryRun {
             onLog?(.info, "[演练模式 1/3][\(trigger)] 将校验无其它代理冲突且星云未连接。")
-            onLog?(.info, "[演练模式 2/3][\(trigger)] 将唤醒 /Applications/星云加速器.app 主窗口并读取状态。")
+            onLog?(.info, "[演练模式 2/3][\(trigger)] 将从托盘/窗口唤醒 /Applications/星云加速器.app 并确认屏幕可见。")
             onLog?(.info, "[演练模式 3/3][\(trigger)] 将通过辅助功能点击主连接按钮并等待 utun + 172.18.0.2 就绪（演练已跳过实际操作）。")
+            Self.appendFileLog("[\(trigger)] Dry-run completed without actions")
             return
         }
 
         guard FileManager.default.fileExists(atPath: XingyunAutoConnectEvaluator.xingyunAppPath) else {
-            onLog?(.error, "[\(trigger)] 未找到 /Applications/星云加速器.app，无法自动启动。")
+            let msg = "[\(trigger)] 未找到 /Applications/星云加速器.app，无法自动启动。"
+            onLog?(.error, msg)
+            Self.appendFileLog(msg)
             refreshStatus()
             return
         }
@@ -257,14 +329,20 @@ final class XingyunAutoStartManager: ObservableObject {
         let trusted = AXIsProcessTrusted()
         accessibilityGranted = trusted
         guard trusted else {
-            onLog?(.warn, "[\(trigger)] 尚未授予「辅助功能」权限，无法自动点击星云连接按钮，请先点击「授权辅助功能」。")
+            let msg = "[\(trigger)] 尚未授予「辅助功能」权限（更新应用后需先移除再重加 ProxySwitch），无法自动点击星云连接按钮。"
+            onLog?(.warn, msg)
+            Self.appendFileLog("[\(trigger)] BLOCKED: AXIsProcessTrusted() == false")
             refreshStatus()
+            if waitForNetwork {
+                onAccessibilityBlockedAtLogin?()
+            }
             return
         }
 
         isConnecting = true
         refreshStatus()
-        onLog?(.info, "[\(trigger)] 开始自动启动并连接星云加速器…")
+        onLog?(.info, "[\(trigger)] 开始自动唤醒并连接星云加速器…")
+        Self.appendFileLog("[\(trigger)] Starting detached flow")
 
         Task { [weak self] in
             guard let self else { return }
@@ -281,6 +359,7 @@ final class XingyunAutoStartManager: ObservableObject {
                 )
             }.value
 
+            Self.appendFileLog("[\(trigger)] Outcome(\(outcome.level.rawValue)): \(outcome.message)")
             self.onLog?(outcome.level, outcome.message)
         }
     }
@@ -293,9 +372,17 @@ final class XingyunAutoStartManager: ObservableObject {
         snapshotProvider: @Sendable () -> NetworkSnapshot
     ) -> (level: SwitchLogEntry.Level, message: String) {
         if waitForNetwork {
-            for _ in 0..<20 {
-                if hasDefaultIPv4Route() { break }
+            var routeReady = false
+            for sec in 0..<30 {
+                if hasDefaultIPv4Route() {
+                    appendFileLog("[\(trigger)] Default IPv4 route ready after \(sec)s")
+                    routeReady = true
+                    break
+                }
                 Thread.sleep(forTimeInterval: 1.0)
+            }
+            if !routeReady {
+                appendFileLog("[\(trigger)] Default IPv4 route timed out after 30s; proceeding")
             }
         }
 
@@ -304,34 +391,20 @@ final class XingyunAutoStartManager: ObservableObject {
             return (.ok, "[\(trigger)] 星云已处于连接状态（\(tunName) · 172.18.0.1），跳过点击。")
         case .skipConflict(let others):
             return (.warn, "[\(trigger)] 检测到其它代理（\(others.joined(separator: "、"))）正在运行，已中止自动连接星云。")
-        case .skipAlreadyConnecting:
-            break
-        case .proceed:
+        case .skipAlreadyConnecting, .proceed:
             break
         }
 
-        _ = runCommand("/usr/bin/open", ["-a", XingyunAutoConnectEvaluator.xingyunAppPath])
-
-        var runningPid: pid_t?
-        var targetBounds: CGRect?
-        var trayRevealAttempted = false
-
-        for step in 0..<24 {
-            Thread.sleep(forTimeInterval: 0.5)
-            runningPid = findXingyunPid()
-            targetBounds = findXingyunMainWindowBounds()
-            if runningPid != nil, targetBounds != nil {
-                break
-            }
-            if step == 5, let pid = runningPid, targetBounds == nil, !trayRevealAttempted {
-                trayRevealAttempted = true
-                revealXingyunWindowViaTrayIfNeeded(pid: pid)
-                _ = runCommand("/usr/bin/open", ["-a", XingyunAutoConnectEvaluator.xingyunAppPath])
-            }
-        }
-
-        guard let pid = runningPid else {
+        let ensured = ensureOnscreenXingyunMainWindow(trigger: trigger, snapshotProvider: snapshotProvider)
+        guard let pid = ensured.pid else {
             return (.error, "[\(trigger)] 启动星云加速器超时，未检测到主进程。")
+        }
+
+        if let revealedBounds = ensured.bounds {
+            appendFileLog("[\(trigger)] Onscreen Xingyun window detected at \(revealedBounds); hydrating WebView 2.5s")
+            Thread.sleep(forTimeInterval: 2.5)
+        } else {
+            appendFileLog("[\(trigger)] Warning: onscreen window still not detected after 3-stage reveal (pid=\(pid))")
         }
 
         for attempt in 1...3 {
@@ -343,47 +416,53 @@ final class XingyunAutoStartManager: ObservableObject {
             case .skipConflict(let others):
                 return (.warn, "[\(trigger)] 检测到其它代理（\(others.joined(separator: "、"))）接入，已停止自动连接。")
             case .skipAlreadyConnecting:
-                break
+                appendFileLog("[\(trigger)] attempt \(attempt): astral-tun already spawning; polling without click")
             case .proceed:
-                if let bounds = targetBounds ?? findXingyunMainWindowBounds() {
-                    targetBounds = bounds
-                    activateApp(pid: pid)
-                    Thread.sleep(forTimeInterval: 0.65)
+                let currentBounds = findOnscreenXingyunMainWindowBounds()
+                    ?? ensureOnscreenXingyunMainWindow(trigger: trigger, snapshotProvider: snapshotProvider).bounds
 
-                    let refreshedBounds = findXingyunMainWindowBounds() ?? bounds
-                    let axTexts = collectStaticTexts(pid: pid)
-                    if XingyunAutoConnectEvaluator.indicatesAlreadyConnected(texts: axTexts) {
-                        // Already connected in UI; wait for tunnel & DNS without clicking
-                    } else {
-                        var didPressAX = false
-                        if let buttonElement = findConnectCandidateElement(pid: pid, windowBounds: refreshedBounds) {
-                            didPressAX = AXUIElementPerformAction(buttonElement, kAXPressAction as CFString) == .success
-                            if didPressAX {
-                                Thread.sleep(forTimeInterval: 2.0)
-                            }
-                        }
-                        if case .proceed = XingyunAutoConnectEvaluator.shouldTriggerAutoConnect(snapshot: snapshotProvider()) {
-                            let axTextsAfter = collectStaticTexts(pid: pid)
-                            if !XingyunAutoConnectEvaluator.indicatesAlreadyConnected(texts: axTextsAfter) {
-                                let clickPoint: CGPoint
-                                if let elementCenter = findConnectCandidateCenter(pid: pid, windowBounds: refreshedBounds) {
-                                    clickPoint = elementCenter
-                                } else {
-                                    clickPoint = XingyunAutoConnectEvaluator.computeConnectButtonPoint(windowBounds: refreshedBounds)
-                                }
-                                postMouseClickPreservingCursor(at: clickPoint)
-                            }
+                guard let bounds = currentBounds else {
+                    appendFileLog("[\(trigger)] attempt \(attempt): no onscreen window found; skipping blind click")
+                    break
+                }
+
+                activateApp(pid: pid)
+                Thread.sleep(forTimeInterval: 0.65)
+
+                let refreshedBounds = findOnscreenXingyunMainWindowBounds() ?? bounds
+                let axTexts = collectStaticTexts(pid: pid)
+                if XingyunAutoConnectEvaluator.indicatesAlreadyConnected(texts: axTexts) {
+                    appendFileLog("[\(trigger)] attempt \(attempt): AX text indicates Connected; waiting for TUN")
+                } else if XingyunAutoConnectEvaluator.indicatesConnecting(texts: axTexts) {
+                    appendFileLog("[\(trigger)] attempt \(attempt): AX text indicates Connecting; waiting without click")
+                } else {
+                    var didPressAX = false
+                    if let buttonElement = findConnectCandidateElement(pid: pid, windowBounds: refreshedBounds) {
+                        didPressAX = AXUIElementPerformAction(buttonElement, kAXPressAction as CFString) == .success
+                        appendFileLog("[\(trigger)] attempt \(attempt): AXPress returned \(didPressAX)")
+                        if didPressAX {
+                            Thread.sleep(forTimeInterval: 2.0)
                         }
                     }
-                } else {
-                    _ = runCommand("/usr/bin/open", ["-a", XingyunAutoConnectEvaluator.xingyunAppPath])
+
+                    let postPressDecision = XingyunAutoConnectEvaluator.shouldTriggerAutoConnect(snapshot: snapshotProvider())
+                    if case .proceed = postPressDecision {
+                        let axTextsAfter = collectStaticTexts(pid: pid)
+                        if !XingyunAutoConnectEvaluator.indicatesAlreadyConnected(texts: axTextsAfter),
+                           !XingyunAutoConnectEvaluator.indicatesConnecting(texts: axTextsAfter) {
+                            let clickPoint = findConnectCandidateCenter(pid: pid, windowBounds: refreshedBounds)
+                                ?? XingyunAutoConnectEvaluator.computeConnectButtonPoint(windowBounds: refreshedBounds)
+                            appendFileLog("[\(trigger)] attempt \(attempt): CGEvent click at (\(Int(clickPoint.x)), \(Int(clickPoint.y))) in window \(refreshedBounds)")
+                            postMouseClickPreservingCursor(at: clickPoint)
+                        }
+                    }
                 }
             }
 
-            // Poll up to 10s (extend +10s if astral-tun started connecting without double-clicking)
+            // Poll up to 12s (extend +10s once if astral-tun started connecting without double-clicking)
             var extraWaitsUsed = false
             var idx = 0
-            while idx < 20 {
+            while idx < 24 {
                 Thread.sleep(forTimeInterval: 0.5)
                 let snap = snapshotProvider()
                 if let tun = snap.xingyunTunInterface, snap.xingyunDnsReady {
@@ -391,8 +470,9 @@ final class XingyunAutoStartManager: ObservableObject {
                     return (.ok, "[\(trigger)] 星云已自动连接并就绪（\(tun.name) · \(tun.ipv4 ?? "172.18.0.1") / DNS 172.18.0.2）。")
                 }
                 let astralRunning = snap.appStatuses.first(where: { $0.profile.id == "xingyun" })?.corePids.isEmpty == false
-                if astralRunning && !extraWaitsUsed && idx >= 18 {
+                if astralRunning && !extraWaitsUsed && idx >= 20 {
                     extraWaitsUsed = true
+                    appendFileLog("[\(trigger)] attempt \(attempt): astral-tun detected; extending poll")
                     idx -= 20
                 }
                 idx += 1
@@ -403,7 +483,56 @@ final class XingyunAutoStartManager: ObservableObject {
             }
         }
 
-        return (.warn, "[\(trigger)] 已唤醒星云并尝试自动连接，但 TUN 暂未就绪，请检查星云账号登录或节点状态。")
+        return (.warn, "[\(trigger)] 已唤醒星云并尝试自动连接，但 TUN 暂未就绪，请点「自启日志」排查或检查星云节点。")
+    }
+
+    nonisolated private static func ensureOnscreenXingyunMainWindow(
+        trigger: String,
+        snapshotProvider: @Sendable () -> NetworkSnapshot
+    ) -> (pid: pid_t?, bounds: CGRect?) {
+        // Stage 1: standard open -a (brings frontmost if supported, or launches fresh)
+        _ = runCommand("/usr/bin/open", ["-a", XingyunAutoConnectEvaluator.xingyunAppPath])
+        for _ in 0..<7 {
+            Thread.sleep(forTimeInterval: 0.5)
+            let pid = findXingyunPid()
+            if let bounds = findOnscreenXingyunMainWindowBounds(), pid != nil {
+                appendFileLog("[\(trigger)] Stage 1 open -a succeeded")
+                return (pid, bounds)
+            }
+        }
+
+        guard let pid = findXingyunPid() else {
+            return (nil, nil)
+        }
+
+        // Stage 2: reveal hidden tray-only --autostart instance via menu bar item / AXExtrasMenuBar
+        appendFileLog("[\(trigger)] Stage 2 revealing tray-hidden Xingyun window (pid=\(pid))")
+        if revealXingyunWindowViaTray(pid: pid) {
+            if let bounds = findOnscreenXingyunMainWindowBounds() {
+                appendFileLog("[\(trigger)] Stage 2 tray reveal succeeded")
+                return (pid, bounds)
+            }
+        }
+
+        // Stage 3: only if confirmed disconnected, restart tray-hidden --autostart instance cleanly without --autostart
+        if case .proceed = XingyunAutoConnectEvaluator.shouldTriggerAutoConnect(snapshot: snapshotProvider()) {
+            appendFileLog("[\(trigger)] Stage 3 restarting tray-only Xingyun without --autostart")
+            terminateXingyunProcess(pid: pid)
+            for _ in 0..<8 {
+                Thread.sleep(forTimeInterval: 0.5)
+                if findXingyunPid() == nil { break }
+            }
+            _ = runCommand("/usr/bin/open", ["-a", XingyunAutoConnectEvaluator.xingyunAppPath])
+            for _ in 0..<16 {
+                Thread.sleep(forTimeInterval: 0.5)
+                if let newPid = findXingyunPid(), let bounds = findOnscreenXingyunMainWindowBounds() {
+                    appendFileLog("[\(trigger)] Stage 3 fresh launch revealed window (newPid=\(newPid))")
+                    return (newPid, bounds)
+                }
+            }
+        }
+
+        return (findXingyunPid(), findOnscreenXingyunMainWindowBounds())
     }
 
     nonisolated private static func hasDefaultIPv4Route() -> Bool {
@@ -428,84 +557,120 @@ final class XingyunAutoStartManager: ObservableObject {
         }
     }
 
+    nonisolated private static func terminateXingyunProcess(pid: pid_t) {
+        DispatchQueue.main.sync {
+            _ = NSRunningApplication(processIdentifier: pid)?.terminate()
+        }
+    }
+
     nonisolated private static func hideXingyunWindow(pid: pid_t) {
         DispatchQueue.main.async {
             NSRunningApplication(processIdentifier: pid)?.hide()
         }
     }
 
-    nonisolated private static func findXingyunMainWindowBounds() -> CGRect? {
-        if let pid = findXingyunPid() {
-            let appEl = AXUIElementCreateApplication(pid)
-            var value: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value) == .success,
-               let windows = value as? [AXUIElement] {
-                for win in windows {
-                    if let frame = axFrame(of: win),
-                       frame.width >= 260, frame.width <= 440, frame.height >= 480 {
-                        return frame
-                    }
-                }
-            }
-        }
-
-        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+    nonisolated private static func findOnscreenXingyunMainWindowBounds() -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
 
-        var fallback: CGRect?
+        for info in list {
+            let owner = info[kCGWindowOwnerName as String] as? String ?? ""
+            let layer = info[kCGWindowLayer as String] as? Int ?? -1
+            let onScreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? true
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict) else {
+                continue
+            }
+            if XingyunAutoConnectEvaluator.isOnscreenXingyunMainWindow(
+                owner: owner,
+                layer: layer,
+                isOnscreen: onScreen,
+                bounds: rect
+            ) {
+                return rect
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func findXingyunTrayIconBounds() -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
         for info in list {
             guard let owner = info[kCGWindowOwnerName as String] as? String,
                   owner == "星云加速器",
-                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 25,
                   let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: boundsDict),
-                  rect.width >= 260, rect.width <= 440, rect.height >= 480 else {
+                  rect.width >= 16, rect.width <= 64,
+                  rect.height >= 16, rect.height <= 48 else {
                 continue
             }
-            if let onScreen = info[kCGWindowIsOnscreen as String] as? Bool, onScreen {
-                return rect
-            }
-            if abs(rect.width - 312) < 4 {
-                return rect
-            }
-            if fallback == nil {
-                fallback = rect
-            }
+            return rect
         }
-        return fallback
+        return nil
     }
 
-    nonisolated private static func revealXingyunWindowViaTrayIfNeeded(pid: pid_t) {
+    nonisolated private static func revealXingyunWindowViaTray(pid: pid_t) -> Bool {
         let appEl = AXUIElementCreateApplication(pid)
         var extrasRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appEl, "AXExtrasMenuBar" as CFString, &extrasRef) == .success,
-              let extrasRef else {
-            return
-        }
-        let extrasBar = unsafeBitCast(extrasRef, to: AXUIElement.self)
-        var childrenRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(extrasBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-              let items = childrenRef as? [AXUIElement],
-              let firstItem = items.first else {
-            return
-        }
-        _ = AXUIElementPerformAction(firstItem, kAXPressAction as CFString)
-        Thread.sleep(forTimeInterval: 0.4)
+        var trayItems: [AXUIElement] = []
 
-        var menuChildrenRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(firstItem, kAXChildrenAttribute as CFString, &menuChildrenRef) == .success,
-           let subMenus = menuChildrenRef as? [AXUIElement] {
-            for element in flattenAXTree(roots: subMenus, maxDepth: 4) {
-                let role = axStringAttr(element, kAXRoleAttribute as CFString) ?? ""
-                guard role == (kAXMenuItemRole as String) else { continue }
-                let title = (axStringAttr(element, kAXTitleAttribute as CFString) ?? "").lowercased()
-                if title.contains("打开") || title.contains("显示") || title.contains("open") || title.contains("show") {
-                    _ = AXUIElementPerformAction(element, kAXPressAction as CFString)
-                    return
+        if AXUIElementCopyAttributeValue(appEl, "AXExtrasMenuBar" as CFString, &extrasRef) == .success,
+           let extrasRef {
+            let extrasBar = unsafeBitCast(extrasRef, to: AXUIElement.self)
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(extrasBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let items = childrenRef as? [AXUIElement] {
+                trayItems = items
+            }
+        }
+
+        if let firstItem = trayItems.first {
+            _ = AXUIElementPerformAction(firstItem, kAXPressAction as CFString)
+            Thread.sleep(forTimeInterval: 0.45)
+            if findOnscreenXingyunMainWindowBounds() != nil {
+                return true
+            }
+            var menuChildrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(firstItem, kAXChildrenAttribute as CFString, &menuChildrenRef) == .success,
+               let subMenus = menuChildrenRef as? [AXUIElement],
+               pressShowMenuItem(in: subMenus) {
+                Thread.sleep(forTimeInterval: 0.8)
+                if findOnscreenXingyunMainWindowBounds() != nil {
+                    return true
                 }
             }
         }
+
+        if let trayBounds = findXingyunTrayIconBounds() {
+            let trayPoint = CGPoint(x: trayBounds.midX, y: trayBounds.midY)
+            postMouseClickPreservingCursor(at: trayPoint)
+            Thread.sleep(forTimeInterval: 0.45)
+            if findOnscreenXingyunMainWindowBounds() != nil {
+                return true
+            }
+            if pressShowMenuItem(in: [appEl]) {
+                Thread.sleep(forTimeInterval: 0.8)
+                return findOnscreenXingyunMainWindowBounds() != nil
+            }
+        }
+
+        return false
+    }
+
+    nonisolated private static func pressShowMenuItem(in roots: [AXUIElement]) -> Bool {
+        for element in flattenAXTree(roots: roots, maxDepth: 5) {
+            let role = axStringAttr(element, kAXRoleAttribute as CFString) ?? ""
+            guard role == (kAXMenuItemRole as String) else { continue }
+            let title = (axStringAttr(element, kAXTitleAttribute as CFString) ?? "").lowercased()
+            if title.contains("显示窗口") || title.contains("显示") || title.contains("打开") || title.contains("show") || title.contains("open") {
+                return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+            }
+        }
+        return false
     }
 
     nonisolated private static func collectStaticTexts(pid: pid_t) -> [String] {
@@ -525,12 +690,14 @@ final class XingyunAutoStartManager: ObservableObject {
     nonisolated private static func findConnectCandidateElement(pid: pid_t, windowBounds: CGRect) -> AXUIElement? {
         let appEl = AXUIElementCreateApplication(pid)
         let elements = flattenAXTree(roots: [appEl], maxDepth: 10)
-        let centerX = windowBounds.midX
-        let targetY = windowBounds.origin.y + windowBounds.height * 0.55
 
         for el in elements {
             let role = axStringAttr(el, kAXRoleAttribute as CFString) ?? ""
             guard role == (kAXButtonRole as String) || role == (kAXGroupRole as String) || role == "AXLink" else {
+                continue
+            }
+            guard let frame = axFrame(of: el),
+                  XingyunAutoConnectEvaluator.isConnectButtonCandidateFrame(frame, in: windowBounds) else {
                 continue
             }
             let combined = [
@@ -546,18 +713,7 @@ final class XingyunAutoStartManager: ObservableObject {
                 || combined.contains("smart") || combined.contains("auto start") {
                 continue
             }
-            if combined.contains("connect") || combined.contains("连接") || combined.contains("加速") {
-                if let frame = axFrame(of: el), frame.height >= 40 {
-                    return el
-                }
-            }
-            if let frame = axFrame(of: el),
-               frame.width >= 80, frame.width <= 200,
-               frame.height >= 80, frame.height <= 200,
-               abs(frame.midX - centerX) <= 60,
-               abs(frame.midY - targetY) <= 95 {
-                return el
-            }
+            return el
         }
         return nil
     }
@@ -634,6 +790,36 @@ final class XingyunAutoStartManager: ObservableObject {
             usleep(45_000)
             CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: previousLocation, mouseButton: .left)?
                 .post(tap: .cghidEventTap)
+        }
+    }
+
+    nonisolated private static func appendFileLog(_ message: String) {
+        let url = XingyunAutoConnectEvaluator.autostartLogURL()
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let size = (attrs[.size] as? NSNumber)?.intValue,
+               size > 65_536,
+               let existing = try? Data(contentsOf: url),
+               existing.count > 32_768 {
+                let tail = Data(existing.suffix(32_768))
+                try tail.write(to: url, options: .atomic)
+            }
+            let fmt = ISO8601DateFormatter()
+            fmt.formatOptions = [.withInternetDateTime]
+            let line = "[\(fmt.string(from: Date()))] \(message)\n"
+            guard let data = line.data(using: .utf8) else { return }
+            if fm.fileExists(atPath: url.path) {
+                let handle = try FileHandle(forWritingTo: url)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+            } else {
+                try data.write(to: url, options: .atomic)
+            }
+        } catch {
+            // Ignore log write failure so automation never aborts
         }
     }
 

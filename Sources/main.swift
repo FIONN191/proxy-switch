@@ -26,6 +26,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         xingyunAutoStart.onLog = { [weak engine] level, msg in
             engine?.appendLog(level, msg)
         }
+        xingyunAutoStart.onAccessibilityBlockedAtLogin = { [weak self] in
+            self?.showMainWindow()
+        }
         engine.onXingyunLaunchedReadyForAutoConnect = { [weak self] in
             guard let self,
                   self.xingyunAutoStart.autoStartAndConnectEnabled,
@@ -52,7 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         if isLoginLaunch && xingyunAutoStart.autoStartAndConnectEnabled {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard let self, self.xingyunAutoStart.autoStartAndConnectEnabled else { return }
                 let ignoreIdle = self.engine.ignoreIdleAntify
                 self.xingyunAutoStart.performAutoConnect(

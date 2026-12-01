@@ -562,6 +562,73 @@ func testClaudeToggleLaunchGuardAndStop() {
     print("PASS: testClaudeToggleLaunchGuardAndStop")
 }
 
+func testXingyunOnscreenWindowAndButtonFilter() {
+    let validWindow = CGRect(x: 579, y: 155, width: 312, height: 576)
+    expect(
+        XingyunAutoConnectEvaluator.isOnscreenXingyunMainWindow(
+            owner: "星云加速器",
+            layer: 0,
+            isOnscreen: true,
+            bounds: validWindow
+        ),
+        "Visible 312x576 layer 0 Xingyun window must match"
+    )
+    expect(
+        !XingyunAutoConnectEvaluator.isOnscreenXingyunMainWindow(
+            owner: "星云加速器",
+            layer: 0,
+            isOnscreen: false,
+            bounds: validWindow
+        ),
+        "Offscreen tray-hidden 312x576 window must NOT match"
+    )
+    expect(
+        !XingyunAutoConnectEvaluator.isOnscreenXingyunMainWindow(
+            owner: "星云加速器",
+            layer: 0,
+            isOnscreen: true,
+            bounds: CGRect(x: 0, y: 456, width: 500, height: 500)
+        ),
+        "500x500 WebKit helper window must NOT match"
+    )
+    expect(
+        !XingyunAutoConnectEvaluator.isOnscreenXingyunMainWindow(
+            owner: "星云加速器",
+            layer: 0,
+            isOnscreen: true,
+            bounds: CGRect(x: 0, y: 0, width: 1470, height: 36)
+        ),
+        "1470x36 menu bar window must NOT match"
+    )
+
+    // Button candidate frame check: circular center button vs dropdown vs full window
+    let circularBtn = CGRect(x: validWindow.midX - 76, y: validWindow.origin.y + validWindow.height * 0.55 - 76, width: 152, height: 152)
+    expect(
+        XingyunAutoConnectEvaluator.isConnectButtonCandidateFrame(circularBtn, in: validWindow),
+        "Center circular button frame must pass"
+    )
+    let appSelectionDropdown = CGRect(x: validWindow.origin.x + 16, y: validWindow.origin.y + 125, width: 280, height: 44)
+    expect(
+        !XingyunAutoConnectEvaluator.isConnectButtonCandidateFrame(appSelectionDropdown, in: validWindow),
+        "App Selection dropdown must NOT pass connect button frame filter"
+    )
+    expect(
+        !XingyunAutoConnectEvaluator.isConnectButtonCandidateFrame(validWindow, in: validWindow),
+        "Full window frame must NOT pass connect button frame filter"
+    )
+
+    // Connecting vs Disconnected text guards
+    expect(
+        XingyunAutoConnectEvaluator.indicatesConnecting(texts: ["星云加速器 - 正在连接...", "Connecting..."]),
+        "Must detect connecting strings"
+    )
+    expect(
+        !XingyunAutoConnectEvaluator.indicatesConnecting(texts: ["星云加速器 - 已断开", "Status: Disconnected"]),
+        "Must NOT treat disconnected as connecting"
+    )
+    print("PASS: testXingyunOnscreenWindowAndButtonFilter")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -579,6 +646,7 @@ enum ProxySwitchTestRunner {
         testXingyunAutoConnectSafetyGuards()
         testOnDemandShadowrocketCacheAndDeferredState()
         testClaudeToggleLaunchGuardAndStop()
+        testXingyunOnscreenWindowAndButtonFilter()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }

@@ -446,6 +446,29 @@ struct MainWindowView: View {
             .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.amber.opacity(0.45), lineWidth: 1))
         }
 
+        if xingyunAutoStart.autoStartAndConnectEnabled && !xingyunAutoStart.accessibilityGranted {
+            HStack(spacing: 12) {
+                Circle().fill(EgoTheme.amber).frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("开机自动连接星云待重新授权「辅助功能」")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(EgoTheme.text0)
+                    Text("每次应用内更新后签名变更，macOS 需要重新勾选权限：点右侧打开系统设置，先选中 ProxySwitch 点「-」移除再点「+」重新添加即可恢复开机自动连接。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(EgoTheme.text2)
+                }
+                Spacer()
+                Button("打开辅助功能设置") {
+                    xingyunAutoStart.requestAccessibilityPermission()
+                }
+                .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+            }
+            .padding(12)
+            .background(EgoTheme.amber.opacity(0.10))
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.amber.opacity(0.45), lineWidth: 1))
+        }
+
         if !conflictApps.isEmpty {
             HStack(spacing: 12) {
                 Circle().fill(EgoTheme.red).frame(width: 9, height: 9)
@@ -620,14 +643,24 @@ struct MainWindowView: View {
                     }
                     return "未开启开机自启"
                 }()
-                Text(badgeText)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(
-                        !xingyunAutoStart.accessibilityGranted
-                            ? EgoTheme.amber
-                            : (xingyunAutoStart.autoStartAndConnectEnabled && xingyunAutoStart.launchAgentInstalled ? EgoTheme.greenDark : EgoTheme.text3)
-                    )
-                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    Button("自启日志") {
+                        xingyunAutoStart.openAutostartLog()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(EgoTheme.blue5)
+                    .help("打开 ~/Library/Logs/ProxySwitch-autostart.log 查看开机自启记录")
+
+                    Text(badgeText)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(
+                            !xingyunAutoStart.accessibilityGranted
+                                ? EgoTheme.amber
+                                : (xingyunAutoStart.autoStartAndConnectEnabled && xingyunAutoStart.launchAgentInstalled ? EgoTheme.greenDark : EgoTheme.text3)
+                        )
+                        .lineLimit(1)
+                }
             }
 
             let statusColor: Color = {
