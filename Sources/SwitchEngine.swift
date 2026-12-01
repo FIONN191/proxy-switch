@@ -10,6 +10,7 @@ protocol SystemActionExecutor {
     func clearWifiSystemProxy() -> Bool
     func configureShadowrocketOfflineSplitAndModule() -> Bool
     func openURLString(_ urlString: String) -> Bool
+    func launchClaudeCodeInTerminal() -> Bool
 }
 
 final class LiveSystemExecutor: SystemActionExecutor {
@@ -94,6 +95,46 @@ final class LiveSystemExecutor: SystemActionExecutor {
         guard let url = URL(string: urlString) else { return false }
         return NSWorkspace.shared.open(url)
     }
+
+    func launchClaudeCodeInTerminal() -> Bool {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.local/bin/claude",
+            "/opt/homebrew/bin/claude",
+            "/usr/local/bin/claude",
+        ]
+        var resolvedPath = candidates.first { fm.isExecutableFile(atPath: $0) }
+        if resolvedPath == nil {
+            let whichOut = SystemProbe.runCommand(
+                "/bin/zsh",
+                ["-lc", "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v claude || true"]
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !whichOut.isEmpty && fm.isExecutableFile(atPath: whichOut) {
+                resolvedPath = whichOut
+            }
+        }
+        guard let claudePath = resolvedPath else { return false }
+
+        let cacheDir = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/io.github.fionn191.proxyswitch", isDirectory: true)
+        do {
+            try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            let scriptURL = cacheDir.appendingPathComponent("launch-claude-code.command")
+            let escapedPath = claudePath.replacingOccurrences(of: "'", with: "'\\''")
+            let scriptBody = """
+            #!/bin/zsh
+            export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+            cd "$HOME"
+            exec '\(escapedPath)'
+            """
+            try scriptBody.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            return NSWorkspace.shared.open(scriptURL)
+        } catch {
+            return false
+        }
+    }
 }
 
 final class MockSystemExecutor: SystemActionExecutor {
@@ -102,6 +143,7 @@ final class MockSystemExecutor: SystemActionExecutor {
         case sigterm(pid: Int32)
         case stopNc(String)
         case launch(String)
+        case launchClaudeCode
         case clearProxy
         case configureShadowrocket
         case openURL(String)
@@ -141,6 +183,11 @@ final class MockSystemExecutor: SystemActionExecutor {
         actions.append(.openURL(urlString))
         return true
     }
+
+    func launchClaudeCodeInTerminal() -> Bool {
+        actions.append(.launchClaudeCode)
+        return launchResult
+    }
 }
 
 @MainActor
@@ -149,6 +196,7 @@ final class SwitchEngine: ObservableObject {
     @Published private(set) var isSwitching = false
     @Published private(set) var switchingStatusText = ""
     @Published var pendingGate: ClaudeGatePrompt?
+    @Published var pendingClaudeLaunchGuard: ClaudeLaunchGuardPrompt?
     @Published var pendingDirtyProxyFix = false
     @Published var dryRunMode = false
     @Published var logs: [SwitchLogEntry] = []
@@ -278,6 +326,112 @@ final class SwitchEngine: ObservableObject {
     func cancelGate() {
         pendingGate = nil
         appendLog(.info, "已取消切换，保持当前代理不变。")
+    }
+
+    func requestToggleClaude(_ target: ClaudeTargetApp) {
+        let snap = snapshotProvider(installedApps, ignoreIdleAntify)
+        snapshot = snap
+        let isRunning = (target == .claudeDesktop) ? snap.isClaudeDesktopRunning : snap.isClaudeCodeRunning
+
+        if isRunning {
+            if dryRunMode {
+                appendLog(.info, "[演练模式] 将关闭 \(target.displayName)（不改动真实进程）。")
+                return
+            }
+            if target == .claudeDesktop {
+                executor.terminateApp(bundleId: target.desktopBundleId, pids: snap.claudeDesktopPids)
+                appendLog(.ok, "已发送退出指令给 Claude Desktop。")
+            } else {
+                for pid in snap.claudeCliPids {
+                    executor.sendSigterm(pid: pid)
+                }
+                appendLog(.ok, "已发送退出信号给 \(snap.claudeCliPids.count) 个 Claude Code 会话。")
+            }
+            scheduleDelayedRefreshes()
+            return
+        }
+
+        if dryRunMode {
+            appendLog(.info, "[演练模式] 将启动 \(target.displayName)（当前链路：\(snap.verdict.title)）。")
+            return
+        }
+
+        if snap.verdict == .claudeSafe {
+            performLaunchClaude(target)
+        } else {
+            pendingClaudeLaunchGuard = ClaudeLaunchGuardPrompt(
+                target: target,
+                currentVerdict: snap.verdict,
+                currentHeadline: snap.headline
+            )
+            appendLog(.warn, "安全拦截：当前处于「\(snap.verdict.title)」，已弹出防串 IP 确认后再决定是否启动 \(target.displayName)。")
+        }
+    }
+
+    func performLaunchClaude(_ target: ClaudeTargetApp) {
+        switch target {
+        case .claudeDesktop:
+            let ok = executor.launchApp(at: target.desktopAppPath)
+            appendLog(ok ? .ok : .error, ok ? "已启动 Claude Desktop。" : "启动 Claude Desktop 失败，请检查 /Applications/Claude.app。")
+        case .claudeCode:
+            let ok = executor.launchClaudeCodeInTerminal()
+            appendLog(ok ? .ok : .error, ok ? "已在终端启动 Claude Code 会话。" : "启动 Claude Code 失败，请确认本机已安装 claude CLI。")
+        }
+        scheduleDelayedRefreshes()
+    }
+
+    func confirmForceLaunchClaude() {
+        guard let prompt = pendingClaudeLaunchGuard else { return }
+        pendingClaudeLaunchGuard = nil
+        appendLog(.warn, "已手动确认在非星云安全状态下强制启动 \(prompt.target.displayName)。")
+        performLaunchClaude(prompt.target)
+    }
+
+    func switchToXingyunFromLaunchGuard() {
+        pendingClaudeLaunchGuard = nil
+        guard let xingyun = installedApps.first(where: { $0.id == "xingyun" }) else {
+            appendLog(.error, "未找到已安装的星云加速器，请先检查 /Applications。")
+            return
+        }
+        requestSwitch(to: xingyun)
+    }
+
+    func cancelClaudeLaunchGuard() {
+        pendingClaudeLaunchGuard = nil
+        appendLog(.info, "已取消启动 Claude。")
+    }
+
+    func stopAllClaudeProcesses() {
+        let snap = snapshotProvider(installedApps, ignoreIdleAntify)
+        snapshot = snap
+        guard snap.hasClaudeProcessRunning else {
+            appendLog(.info, "当前没有运行中的 Claude / Token Monitor 进程。")
+            return
+        }
+        if dryRunMode {
+            appendLog(.info, "[演练模式] 将退出全部 Claude Desktop / Claude Code / Token Monitor 进程。")
+            return
+        }
+        if !snap.claudeDesktopPids.isEmpty {
+            executor.terminateApp(bundleId: ClaudeTargetApp.claudeDesktop.desktopBundleId, pids: snap.claudeDesktopPids)
+        }
+        for pid in snap.claudeCliPids {
+            executor.sendSigterm(pid: pid)
+        }
+        if !snap.tokenMonitorPids.isEmpty {
+            executor.terminateApp(bundleId: "com.tokenmonitor.app", pids: snap.tokenMonitorPids)
+        }
+        appendLog(.ok, "已发送退出信号给全部运行中的 Claude 相关进程。")
+        scheduleDelayedRefreshes()
+    }
+
+    private func scheduleDelayedRefreshes() {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            self?.refreshNow()
+            try? await Task.sleep(nanoseconds: 1_300_000_000)
+            self?.refreshNow()
+        }
     }
 
     func fixDirtySystemProxy() {

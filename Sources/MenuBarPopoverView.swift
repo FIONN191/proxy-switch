@@ -69,6 +69,67 @@ struct MenuBarPopoverView: View {
                 .clipShape(EgoTheme.cardShape(8))
                 .overlay(EgoTheme.cardShape(8).strokeBorder(EgoTheme.hairline, lineWidth: 1))
 
+                // Real-time Claude Desktop & Claude Code status + 1-click toggles
+                VStack(spacing: 0) {
+                    let isSafeEnv = engine.snapshot.verdict == .claudeSafe
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(engine.snapshot.isClaudeDesktopRunning ? (isSafeEnv ? EgoTheme.green : EgoTheme.red) : EgoTheme.text3)
+                            .frame(width: 7, height: 7)
+                        Text("Claude Desktop")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(EgoTheme.text0)
+                        Spacer()
+                        Text(engine.snapshot.isClaudeDesktopRunning ? "运行中" : "未运行")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(engine.snapshot.isClaudeDesktopRunning ? (isSafeEnv ? EgoTheme.greenDark : EgoTheme.red) : EgoTheme.text3)
+                        if engine.snapshot.isClaudeDesktopRunning {
+                            Button("关闭") {
+                                engine.requestToggleClaude(.claudeDesktop)
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true, danger: true))
+                        } else {
+                            Button("开启") {
+                                engine.requestToggleClaude(.claudeDesktop)
+                            }
+                            .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+
+                    Divider().background(EgoTheme.hairline)
+
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(engine.snapshot.isClaudeCodeRunning ? (isSafeEnv ? EgoTheme.green : EgoTheme.red) : EgoTheme.text3)
+                            .frame(width: 7, height: 7)
+                        Text("Claude Code CLI")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(EgoTheme.text0)
+                        Spacer()
+                        Text(engine.snapshot.isClaudeCodeRunning ? "运行中 (\(engine.snapshot.claudeCliPids.count))" : "未运行")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(engine.snapshot.isClaudeCodeRunning ? (isSafeEnv ? EgoTheme.greenDark : EgoTheme.red) : EgoTheme.text3)
+                        if engine.snapshot.isClaudeCodeRunning {
+                            Button("关闭") {
+                                engine.requestToggleClaude(.claudeCode)
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true, danger: true))
+                        } else {
+                            Button("开启") {
+                                engine.requestToggleClaude(.claudeCode)
+                            }
+                            .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                }
+                .background(EgoTheme.surface1)
+                .clipShape(EgoTheme.cardShape(8))
+                .overlay(EgoTheme.cardShape(8).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+
                 // Pinned proxy quick switch list
                 VStack(spacing: 0) {
                     ForEach(Array(pinnedStatuses.enumerated()), id: \.element.id) { idx, st in
@@ -201,6 +262,15 @@ struct MenuBarPopoverView: View {
                 gate: gate,
                 onConfirm: { engine.confirmGateAndSwitch() },
                 onCancel: { engine.cancelGate() }
+            )
+        }
+        .sheet(item: $engine.pendingClaudeLaunchGuard) { prompt in
+            ClaudeLaunchGuardSheet(
+                prompt: prompt,
+                hasXingyunInstalled: engine.installedApps.contains(where: { $0.id == "xingyun" }),
+                onSwitchToXingyun: { engine.switchToXingyunFromLaunchGuard() },
+                onConfirmLaunch: { engine.confirmForceLaunchClaude() },
+                onCancel: { engine.cancelClaudeLaunchGuard() }
             )
         }
     }

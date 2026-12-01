@@ -290,6 +290,14 @@ struct NetworkSnapshot: Codable, Equatable {
         !claudeCliPids.isEmpty || !claudeDesktopPids.isEmpty || !tokenMonitorPids.isEmpty
     }
 
+    var isClaudeDesktopRunning: Bool {
+        !claudeDesktopPids.isEmpty
+    }
+
+    var isClaudeCodeRunning: Bool {
+        !claudeCliPids.isEmpty
+    }
+
     var claudeProcessSummary: String {
         var items: [String] = []
         if !claudeCliPids.isEmpty { items.append("claude CLI (\(claudeCliPids.count))") }
@@ -297,6 +305,35 @@ struct NetworkSnapshot: Codable, Equatable {
         if !tokenMonitorPids.isEmpty { items.append("Token Monitor (\(tokenMonitorPids.count))") }
         return items.isEmpty ? "全部未运行" : items.joined(separator: "、")
     }
+}
+
+enum ClaudeTargetApp: String, Equatable, Identifiable, Sendable {
+    case claudeDesktop
+    case claudeCode
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .claudeDesktop: return "Claude Desktop"
+        case .claudeCode: return "Claude Code CLI"
+        }
+    }
+
+    var desktopAppPath: String {
+        "/Applications/Claude.app"
+    }
+
+    var desktopBundleId: String {
+        "com.anthropic.claudefordesktop"
+    }
+}
+
+struct ClaudeLaunchGuardPrompt: Identifiable, Equatable {
+    let id = UUID()
+    let target: ClaudeTargetApp
+    let currentVerdict: SwitchVerdict
+    let currentHeadline: String
 }
 
 struct ClaudeGatePrompt: Identifiable, Equatable {

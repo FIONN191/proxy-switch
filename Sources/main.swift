@@ -91,7 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         popover = NSPopover()
         popover.behavior = .transient
-        popover.contentSize = NSSize(width: 345, height: 430)
+        popover.contentSize = NSSize(width: 345, height: 505)
         popover.contentViewController = NSHostingController(
             rootView: MenuBarPopoverView(
                 engine: engine,
@@ -111,7 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let rootView = MainWindowView(engine: engine, updater: updater, xingyunAutoStart: xingyunAutoStart)
         let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 770),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -180,6 +180,7 @@ private func makeSanitizedDemoEngine() -> SwitchEngine {
         runningGuiBundleIds: [
             "com.locklayertech.astral-win": [1024],
             "com.lester.Antify": [1098],
+            "com.anthropic.claudefordesktop": [4096],
         ],
         processRecords: [
             ProcessRecord(pid: 1025, comm: "astral-tun", fullCommand: "/usr/local/bin/astral-tun"),
@@ -325,7 +326,7 @@ if args.contains("--dump-snapshot") {
         let ok1 = renderSwiftUIViewToPNG(
             MainWindowView(engine: engine, updater: demoUpdater, xingyunAutoStart: demoAutoStart),
             width: 960,
-            fixedHeight: 680,
+            fixedHeight: 770,
             outFile: outDir.appendingPathComponent("desktop-console.png")
         )
         let ok2 = renderSwiftUIViewToPNG(

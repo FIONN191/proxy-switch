@@ -25,6 +25,7 @@ struct MainWindowView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     telemetryStrip
+                    claudeControlBar
                     alertBanners
                     mainColumns
                 }
@@ -32,7 +33,7 @@ struct MainWindowView: View {
             }
             .background(EgoTheme.pageBg)
         }
-        .frame(minWidth: 920, minHeight: 660)
+        .frame(minWidth: 920, minHeight: 700)
         .background(EgoTheme.pageBg)
         .preferredColorScheme(.light)
         .sheet(item: $engine.pendingGate) { gate in
@@ -40,6 +41,15 @@ struct MainWindowView: View {
                 gate: gate,
                 onConfirm: { engine.confirmGateAndSwitch() },
                 onCancel: { engine.cancelGate() }
+            )
+        }
+        .sheet(item: $engine.pendingClaudeLaunchGuard) { prompt in
+            ClaudeLaunchGuardSheet(
+                prompt: prompt,
+                hasXingyunInstalled: engine.installedApps.contains(where: { $0.id == "xingyun" }),
+                onSwitchToXingyun: { engine.switchToXingyunFromLaunchGuard() },
+                onConfirmLaunch: { engine.confirmForceLaunchClaude() },
+                onCancel: { engine.cancelClaudeLaunchGuard() }
             )
         }
     }
@@ -181,6 +191,135 @@ struct MainWindowView: View {
         .overlay(
             EgoTheme.cardShape(10)
                 .strokeBorder(EgoTheme.hairline, lineWidth: 1)
+        )
+    }
+
+    private var claudeControlBar: some View {
+        let isSafeEnv = engine.snapshot.verdict == .claudeSafe
+        let desktopRunning = engine.snapshot.isClaudeDesktopRunning
+        let codeRunning = engine.snapshot.isClaudeCodeRunning
+
+        return HStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if FileManager.default.fileExists(atPath: ClaudeTargetApp.claudeDesktop.desktopAppPath) {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: ClaudeTargetApp.claudeDesktop.desktopAppPath))
+                        .resizable()
+                        .frame(width: 24, height: 24)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(EgoTheme.blue0)
+                            .frame(width: 24, height: 24)
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(EgoTheme.blue5)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Claude Desktop")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(EgoTheme.text0)
+                        EgoStatusChip(
+                            text: desktopRunning ? "运行中" : "未运行",
+                            color: desktopRunning ? (isSafeEnv ? EgoTheme.green : EgoTheme.red) : EgoTheme.text3
+                        )
+                    }
+                    Text(
+                        desktopRunning
+                            ? "PID \(engine.snapshot.claudeDesktopPids.map(String.init).joined(separator: ",")) · \(isSafeEnv ? "星云护航中" : "非星云风险")"
+                            : (isSafeEnv ? "星云安全就绪 · 可点击开启" : "开启前会先检查当前链路")
+                    )
+                    .font(.system(size: 10.5))
+                    .foregroundColor(desktopRunning && !isSafeEnv ? EgoTheme.red : EgoTheme.text2)
+                    .lineLimit(1)
+                }
+
+                Spacer()
+
+                if desktopRunning {
+                    Button("关闭") {
+                        engine.requestToggleClaude(.claudeDesktop)
+                    }
+                    .buttonStyle(EgoOutlinePillButtonStyle(compact: true, danger: true))
+                } else {
+                    Button("开启") {
+                        engine.requestToggleClaude(.claudeDesktop)
+                    }
+                    .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            dividerV
+
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(codeRunning ? (isSafeEnv ? EgoTheme.green.opacity(0.14) : EgoTheme.red.opacity(0.14)) : EgoTheme.surface2)
+                        .frame(width: 24, height: 24)
+                    Image(systemName: "terminal.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(codeRunning ? (isSafeEnv ? EgoTheme.greenDark : EgoTheme.red) : EgoTheme.blue8)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Claude Code CLI")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(EgoTheme.text0)
+                        EgoStatusChip(
+                            text: codeRunning ? "运行中 (\(engine.snapshot.claudeCliPids.count))" : "未运行",
+                            color: codeRunning ? (isSafeEnv ? EgoTheme.green : EgoTheme.red) : EgoTheme.text3
+                        )
+                    }
+                    Text(
+                        codeRunning
+                            ? "CLI PID \(engine.snapshot.claudeCliPids.map(String.init).joined(separator: ",")) · \(isSafeEnv ? "星云护航中" : "非星云风险")"
+                            : "点击将打开终端运行 claude CLI"
+                    )
+                    .font(.system(size: 10.5))
+                    .foregroundColor(codeRunning && !isSafeEnv ? EgoTheme.red : EgoTheme.text2)
+                    .lineLimit(1)
+                }
+
+                Spacer()
+
+                if codeRunning {
+                    Button("关闭") {
+                        engine.requestToggleClaude(.claudeCode)
+                    }
+                    .buttonStyle(EgoOutlinePillButtonStyle(compact: true, danger: true))
+                } else {
+                    Button("开启") {
+                        engine.requestToggleClaude(.claudeCode)
+                    }
+                    .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                }
+
+                if engine.snapshot.hasClaudeProcessRunning {
+                    Button("全关") {
+                        engine.stopAllClaudeProcesses()
+                    }
+                    .buttonStyle(EgoOutlinePillButtonStyle(compact: true, danger: true))
+                    .help("一键退出全部运行中的 Claude Desktop / Claude Code / Token Monitor")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+        }
+        .background(EgoTheme.surface1)
+        .clipShape(EgoTheme.cardShape(10))
+        .overlay(
+            EgoTheme.cardShape(10)
+                .strokeBorder(
+                    (engine.snapshot.hasClaudeProcessRunning && !isSafeEnv) ? EgoTheme.red.opacity(0.42) : EgoTheme.hairline,
+                    lineWidth: 1
+                )
         )
     }
 
@@ -1004,5 +1143,63 @@ struct ClaudeSafetyGateSheet: View {
                 .font(.system(size: 11))
                 .foregroundColor(EgoTheme.text3)
         }
+    }
+}
+
+struct ClaudeLaunchGuardSheet: View {
+    let prompt: ClaudeLaunchGuardPrompt
+    let hasXingyunInstalled: Bool
+    let onSwitchToXingyun: () -> Void
+    let onConfirmLaunch: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(EgoTheme.red)
+                    .frame(width: 10, height: 10)
+                Text("启动 \(prompt.target.displayName) 前安全确认")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(EgoTheme.text0)
+            }
+
+            Text("当前链路处于「\(prompt.currentVerdict.title)」（\(prompt.currentHeadline)），未受星云专属固定节点保护。")
+                .font(.system(size: 12.5))
+                .foregroundColor(EgoTheme.text1)
+
+            Text("在非专属固定 IP 环境下启动 \(prompt.target.displayName)，可能导致账号出口 IP 漂移或触发异常风控；建议先切回星云加速器后再开启。")
+                .font(.system(size: 12))
+                .foregroundColor(EgoTheme.text2)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(EgoTheme.surface2)
+                .clipShape(EgoTheme.cardShape(10))
+                .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+
+            HStack(spacing: 8) {
+                Button("取消") {
+                    onCancel()
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle())
+
+                Spacer()
+
+                if hasXingyunInstalled {
+                    Button("先切回星云") {
+                        onSwitchToXingyun()
+                    }
+                    .buttonStyle(EgoPrimaryPillButtonStyle())
+                }
+
+                Button("仍强制启动") {
+                    onConfirmLaunch()
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle(danger: true))
+            }
+        }
+        .padding(20)
+        .frame(width: 470)
+        .background(EgoTheme.surface1)
     }
 }

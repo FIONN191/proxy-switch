@@ -469,6 +469,99 @@ func testOnDemandShadowrocketCacheAndDeferredState() {
     print("PASS: testOnDemandShadowrocketCacheAndDeferredState")
 }
 
+@MainActor
+func testClaudeToggleLaunchGuardAndStop() {
+    let apps = makeSampleApps()
+    let cleanProxy = SystemProxyState(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, httpHost: "", httpPort: 0, socksHost: "", socksPort: 0)
+    let protection = ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10)
+
+    // 1. In .claudeSafe state -> launches Desktop and Code directly without guard
+    let safeSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["com.locklayertech.astral-win": [100]],
+        processRecords: [ProcessRecord(pid: 101, comm: "astral-tun", fullCommand: "/usr/local/bin/astral-tun")],
+        connectedVpnServices: [],
+        utunInterfaces: [UtunInterfaceInfo(name: "utun6", ipv4: "172.18.0.1", isUp: true)],
+        systemProxy: cleanProxy,
+        dnsServers: ["172.18.0.2"],
+        anthropicSockets: [],
+        protection: protection,
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    let execSafe = MockSystemExecutor()
+    let engineSafe = SwitchEngine(installedApps: apps, executor: execSafe, snapshotProvider: { _, _ in safeSnap }, startPolling: false)
+    engineSafe.requestToggleClaude(.claudeDesktop)
+    engineSafe.requestToggleClaude(.claudeCode)
+    expect(engineSafe.pendingClaudeLaunchGuard == nil, "Must launch without guard in .claudeSafe")
+    expect(execSafe.actions == [.launch("/Applications/Claude.app"), .launchClaudeCode], "Expected Desktop + CLI launches, got \(execSafe.actions)")
+
+    // 2. Outside .claudeSafe (Clash Verge active) -> blocks with guard until confirmForceLaunchClaude()
+    let clashSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["io.github.clash-verge-rev.clash-verge-rev": [200]],
+        processRecords: [ProcessRecord(pid: 201, comm: "verge-mihomo", fullCommand: "verge-mihomo")],
+        connectedVpnServices: [],
+        utunInterfaces: [],
+        systemProxy: cleanProxy,
+        dnsServers: ["192.168.1.1"],
+        anthropicSockets: [],
+        protection: protection,
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    let execGuard = MockSystemExecutor()
+    let engineGuard = SwitchEngine(installedApps: apps, executor: execGuard, snapshotProvider: { _, _ in clashSnap }, startPolling: false)
+    engineGuard.requestToggleClaude(.claudeDesktop)
+    expect(engineGuard.pendingClaudeLaunchGuard?.target == .claudeDesktop, "Expected launch guard outside .claudeSafe")
+    expect(execGuard.actions.isEmpty, "Guarded launch must perform 0 actions before confirmation")
+    engineGuard.confirmForceLaunchClaude()
+    expect(engineGuard.pendingClaudeLaunchGuard == nil, "Guard must clear after confirm")
+    expect(execGuard.actions == [.launch("/Applications/Claude.app")], "Confirming guard must launch Desktop")
+
+    // 3. Stopping running Claude Desktop & Claude Code
+    let runningClaudeSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: [
+            "com.locklayertech.astral-win": [100],
+            "com.anthropic.claudefordesktop": [500],
+        ],
+        processRecords: [
+            ProcessRecord(pid: 101, comm: "astral-tun", fullCommand: "/usr/local/bin/astral-tun"),
+            ProcessRecord(pid: 601, comm: "claude", fullCommand: "/Users/test/.local/bin/claude"),
+            ProcessRecord(pid: 602, comm: "claude", fullCommand: "/Users/test/.local/bin/claude"),
+        ],
+        connectedVpnServices: [],
+        utunInterfaces: [UtunInterfaceInfo(name: "utun6", ipv4: "172.18.0.1", isUp: true)],
+        systemProxy: cleanProxy,
+        dnsServers: ["172.18.0.2"],
+        anthropicSockets: [],
+        protection: protection,
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    let execStop = MockSystemExecutor()
+    let engineStop = SwitchEngine(installedApps: apps, executor: execStop, snapshotProvider: { _, _ in runningClaudeSnap }, startPolling: false)
+    engineStop.requestToggleClaude(.claudeDesktop)
+    engineStop.requestToggleClaude(.claudeCode)
+    expect(
+        execStop.actions == [.terminate(bundleId: "com.anthropic.claudefordesktop", pids: [500]), .sigterm(pid: 601), .sigterm(pid: 602)],
+        "Expected terminate + sigterm stops, got \(execStop.actions)"
+    )
+
+    // 4. Dry run records 0 actions
+    let execDry = MockSystemExecutor()
+    let engineDry = SwitchEngine(installedApps: apps, executor: execDry, snapshotProvider: { _, _ in safeSnap }, startPolling: false)
+    engineDry.dryRunMode = true
+    engineDry.requestToggleClaude(.claudeDesktop)
+    engineDry.requestToggleClaude(.claudeCode)
+    expect(execDry.actions.isEmpty, "Dry-run must execute 0 actions")
+    print("PASS: testClaudeToggleLaunchGuardAndStop")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -485,6 +578,7 @@ enum ProxySwitchTestRunner {
         testXingyunLaunchAgentPlistAndPath()
         testXingyunAutoConnectSafetyGuards()
         testOnDemandShadowrocketCacheAndDeferredState()
+        testClaudeToggleLaunchGuardAndStop()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }
