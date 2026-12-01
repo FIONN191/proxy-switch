@@ -297,6 +297,10 @@ final class SwitchEngine: ObservableObject {
             return
         }
         let ok = executor.configureShadowrocketOfflineSplitAndModule()
+        if ok && (executor is LiveSystemExecutor) {
+            let sr = SystemProbe.readShadowrocketStatus()
+            ShadowrocketStatus.saveCached(sr)
+        }
         appendLog(
             ok ? .ok : .error,
             ok ? "已离线设置 Shadowrocket 为「配置 (Config) 国内外分流」，并写入防 Claude 模块。" : "预设 Shadowrocket 配置失败，请确认本机已初始化过小火箭目录。"
@@ -427,6 +431,10 @@ final class SwitchEngine: ObservableObject {
                 if target.id == "shadowrocket" && autoSr {
                     await self.updateStatus("第 4/4 步：预设小火箭国内外分流 + 防 Claude 模块...")
                     let presetOk = exec.configureShadowrocketOfflineSplitAndModule()
+                    if presetOk && (exec is LiveSystemExecutor) {
+                        let sr = SystemProbe.readShadowrocketStatus()
+                        ShadowrocketStatus.saveCached(sr)
+                    }
                     await self.logOnMain(
                         presetOk ? .ok : .warn,
                         presetOk ? "已预设 Shadowrocket 为「国内外分流 (Config)」并写入防 Claude 模块。" : "Shadowrocket 离线预设未成功，启动后请手动切为「配置」路由。"

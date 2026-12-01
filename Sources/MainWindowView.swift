@@ -156,12 +156,12 @@ struct MainWindowView: View {
             )
             dividerV
             let sr = engine.snapshot.protection.shadowrocket
-            let srLabel = sr.isProtected ? "SR✓" : "SR(\(sr.routingMethod))"
+            let srLabel = sr.isProtected ? "SR✓" : (sr.isDeferred ? "SR(按需)" : "SR(\(sr.routingMethod))")
             telemetryCell(
                 title: "三层防封护盾",
                 value: engine.snapshot.protection.pfAnchorInstalled ? "pf 物理拦截 已装" : "pf 未安装",
                 sub: "CV \(engine.snapshot.protection.clashVergeRejectCount)/10 · Fl \(engine.snapshot.protection.flClashRejectCount)/10 · \(srLabel)",
-                dotColor: (engine.snapshot.protection.pfAnchorInstalled && engine.snapshot.protection.clashVergeRejectCount >= 10 && engine.snapshot.protection.flClashRejectCount >= 10 && sr.isProtected)
+                dotColor: (engine.snapshot.protection.pfAnchorInstalled && engine.snapshot.protection.clashVergeRejectCount >= 10 && engine.snapshot.protection.flClashRejectCount >= 10 && (sr.isProtected || sr.isDeferred))
                     ? EgoTheme.green : EgoTheme.amber
             )
             dividerV
@@ -691,9 +691,15 @@ struct MainWindowView: View {
                         .toggleStyle(.checkbox)
 
                         let sr = engine.snapshot.protection.shadowrocket
-                        Text("小火箭：路由 \(sr.routingMethod) · 模块 \(sr.claudeModuleRejectCount)/8")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(sr.isProtected ? EgoTheme.greenDark : EgoTheme.amber)
+                        if sr.isDeferred {
+                            Text("小火箭：未运行（按需核验，启动零隐私弹窗）")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(EgoTheme.text3)
+                        } else {
+                            Text("小火箭：路由 \(sr.routingMethod) · 模块 \(sr.claudeModuleRejectCount)/8")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(sr.isProtected ? EgoTheme.greenDark : EgoTheme.amber)
+                        }
 
                         HStack(spacing: 8) {
                             Button("预设小火箭分流") {
@@ -910,7 +916,12 @@ struct ProxyRowView: View {
             parts.append("macOS VPN 已连接")
         }
         if status.profile.id == "shadowrocket" {
-            let srSummary = "路由: \(shadowrocket.routingMethod) · 模块: \(shadowrocket.claudeModuleRejectCount)/8"
+            if shadowrocket.isDeferred && parts.isEmpty {
+                return "未运行 · 切入或点「预设小火箭分流」时按需核验"
+            }
+            let srSummary = shadowrocket.isDeferred
+                ? "路由: 按需核验"
+                : "路由: \(shadowrocket.routingMethod) · 模块: \(shadowrocket.claudeModuleRejectCount)/8"
             if parts.isEmpty {
                 return srSummary + (shadowrocket.currentRuleFile.isEmpty ? "" : " · \(shadowrocket.currentRuleFile)")
             }

@@ -441,6 +441,34 @@ func testXingyunAutoConnectSafetyGuards() {
     print("PASS: testXingyunAutoConnectSafetyGuards")
 }
 
+func testOnDemandShadowrocketCacheAndDeferredState() {
+    expect(ShadowrocketStatus.deferred.isDeferred, "ShadowrocketStatus.deferred must have isDeferred = true")
+    expect(!ShadowrocketStatus.deferred.isProtected, "Deferred ShadowrocketStatus must not claim isProtected")
+
+    let suiteName = "io.github.fionn191.proxyswitch.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    expect(ShadowrocketStatus.loadCached(userDefaults: defaults) == nil, "Fresh defaults must have nil Shadowrocket cache")
+
+    let sample = ShadowrocketStatus(routingMethod: "Config", currentRuleFile: "split.conf", claudeModuleRejectCount: 8, isDeferred: false)
+    ShadowrocketStatus.saveCached(sample, userDefaults: defaults)
+
+    let loaded = ShadowrocketStatus.loadCached(userDefaults: defaults)
+    expect(loaded == sample, "Cached ShadowrocketStatus must roundtrip accurately")
+    expect(loaded?.isProtected == true, "Loaded Config+8/8 cache must satisfy isProtected")
+
+    // Saving .deferred or .empty must NOT overwrite valid cached state
+    ShadowrocketStatus.saveCached(.deferred, userDefaults: defaults)
+    ShadowrocketStatus.saveCached(.empty, userDefaults: defaults)
+    expect(ShadowrocketStatus.loadCached(userDefaults: defaults) == sample, "Deferred/empty must not clobber valid cache")
+
+    // Default probe must not crash or fail when container probing is disabled
+    let protection = SystemProbe.readProtectionLayerStatus(probeShadowrocketContainer: false)
+    expect(protection.clashVergeRejectCount >= 0 && protection.flClashRejectCount >= 0, "Non-container protection read must return non-negative counts")
+    print("PASS: testOnDemandShadowrocketCacheAndDeferredState")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -456,6 +484,7 @@ enum ProxySwitchTestRunner {
         testDynamicXingyunUtunDetection()
         testXingyunLaunchAgentPlistAndPath()
         testXingyunAutoConnectSafetyGuards()
+        testOnDemandShadowrocketCacheAndDeferredState()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }

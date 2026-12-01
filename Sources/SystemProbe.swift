@@ -254,8 +254,13 @@ enum SystemProbe {
         let netstatOut = runCommand("/usr/sbin/netstat", ["-anv", "-p", "tcp"])
         let sockets = parseAnthropicSockets(netstatOut)
 
-        let antifyIdle = checkAntifyIsIdleDirect()
-        let protection = readProtectionLayerStatus()
+        let antifyGuiRunning = !(bundlePids["com.lester.Antify"] ?? []).isEmpty
+        let antifyCoreRunning = processRecords.contains { $0.comm.lowercased().contains("antifycore") }
+        let antifyIdle = antifyGuiRunning && !antifyCoreRunning && !systemProxy.anyEnabled
+
+        let shadowrocketRunning = !(bundlePids["com.liguangming.Shadowrocket"] ?? []).isEmpty
+            || connectedVpn.contains("Shadowrocket")
+        let protection = readProtectionLayerStatus(probeShadowrocketContainer: shadowrocketRunning)
 
         let input = EvaluationInput(
             timestamp: Date(),
@@ -435,7 +440,7 @@ enum SystemProbe {
         return false
     }
 
-    static func readProtectionLayerStatus() -> ProtectionLayerStatus {
+    static func readProtectionLayerStatus(probeShadowrocketContainer: Bool = false) -> ProtectionLayerStatus {
         let fm = FileManager.default
         let pfPath = "/etc/pf.anchors/com.local.anthropic-killswitch"
         var pfInstalled = false
@@ -462,7 +467,14 @@ enum SystemProbe {
 
         let flDb = "\(home)/Library/Application Support/com.follow.clash/database.sqlite"
         let flCount = queryFlClashRejectCount(dbPath: flDb)
-        let srStatus = readShadowrocketStatus()
+        let srStatus: ShadowrocketStatus
+        if probeShadowrocketContainer {
+            let liveSr = readShadowrocketStatus()
+            ShadowrocketStatus.saveCached(liveSr)
+            srStatus = liveSr
+        } else {
+            srStatus = ShadowrocketStatus.loadCached() ?? .deferred
+        }
 
         return ProtectionLayerStatus(
             pfAnchorInstalled: pfInstalled,
@@ -570,41 +582,5 @@ enum SystemProbe {
             return Int(sqlite3_column_int(stmt, 0))
         }
         return 0
-    }
-
-    static func checkAntifyIsIdleDirect() -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let dbPath = "\(home)/Library/Group Containers/group.app.com.lester.Antify/Library/Application Support/Configuration/Configuration.store"
-        guard FileManager.default.fileExists(atPath: dbPath) else { return false }
-
-        var db: OpaquePointer?
-        let uri = "file:\(dbPath)?mode=ro&immutable=1"
-        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK,
-              let db = db else {
-            if let db = db { sqlite3_close(db) }
-            return false
-        }
-        defer { sqlite3_close(db) }
-
-        func scalarInt(_ q: String) -> Int {
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, q, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else { return -1 }
-            defer { sqlite3_finalize(stmt) }
-            return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int(stmt, 0)) : -1
-        }
-
-        let rules = scalarInt("SELECT COUNT(*) FROM ZAPPRULE")
-        let proxies = scalarInt("SELECT COUNT(*) FROM ZPROXYSERVERPROFILE")
-        let groups = scalarInt("SELECT COUNT(*) FROM ZPROXYGROUPPROFILE")
-        guard rules == 0 && proxies == 0 && groups == 0 else { return false }
-
-        var stmt: OpaquePointer?
-        let qMode = "SELECT ZDEFAULTMODE FROM ZAPPCONFIGURATION WHERE ZISACTIVE = 1 LIMIT 1"
-        guard sqlite3_prepare_v2(db, qMode, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else { return false }
-        defer { sqlite3_finalize(stmt) }
-        if sqlite3_step(stmt) == SQLITE_ROW, let cStr = sqlite3_column_text(stmt, 0) {
-            return String(cString: cStr).lowercased() == "direct"
-        }
-        return false
     }
 }

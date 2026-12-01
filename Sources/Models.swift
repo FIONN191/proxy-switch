@@ -109,16 +109,76 @@ struct ShadowrocketStatus: Codable, Equatable {
     let routingMethod: String
     let currentRuleFile: String
     let claudeModuleRejectCount: Int
+    let isDeferred: Bool
+
+    init(
+        routingMethod: String,
+        currentRuleFile: String,
+        claudeModuleRejectCount: Int,
+        isDeferred: Bool = false
+    ) {
+        self.routingMethod = routingMethod
+        self.currentRuleFile = currentRuleFile
+        self.claudeModuleRejectCount = claudeModuleRejectCount
+        self.isDeferred = isDeferred
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case routingMethod
+        case currentRuleFile
+        case claudeModuleRejectCount
+        case isDeferred
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.routingMethod = try container.decode(String.self, forKey: .routingMethod)
+        self.currentRuleFile = try container.decode(String.self, forKey: .currentRuleFile)
+        self.claudeModuleRejectCount = try container.decode(Int.self, forKey: .claudeModuleRejectCount)
+        self.isDeferred = try container.decodeIfPresent(Bool.self, forKey: .isDeferred) ?? false
+    }
 
     var isSplitRouting: Bool {
         routingMethod.lowercased() == "config"
     }
 
     var isProtected: Bool {
-        isSplitRouting && claudeModuleRejectCount >= 8
+        !isDeferred && isSplitRouting && claudeModuleRejectCount >= 8
     }
 
-    static let empty = ShadowrocketStatus(routingMethod: "Unknown", currentRuleFile: "", claudeModuleRejectCount: 0)
+    static let empty = ShadowrocketStatus(routingMethod: "Unknown", currentRuleFile: "", claudeModuleRejectCount: 0, isDeferred: false)
+    static let deferred = ShadowrocketStatus(routingMethod: "待按需核验", currentRuleFile: "", claudeModuleRejectCount: 0, isDeferred: true)
+
+    nonisolated static let cacheKey = "ProxySwitch.cachedShadowrocketStatus"
+
+    static func loadCached(userDefaults: UserDefaults = .standard) -> ShadowrocketStatus? {
+        guard let data = userDefaults.data(forKey: cacheKey),
+              let decoded = try? JSONDecoder().decode(ShadowrocketStatus.self, from: data) else {
+            return nil
+        }
+        return ShadowrocketStatus(
+            routingMethod: decoded.routingMethod,
+            currentRuleFile: decoded.currentRuleFile,
+            claudeModuleRejectCount: decoded.claudeModuleRejectCount,
+            isDeferred: false
+        )
+    }
+
+    static func saveCached(_ status: ShadowrocketStatus, userDefaults: UserDefaults = .standard) {
+        guard !status.isDeferred,
+              (status.routingMethod != "Unknown" || status.claudeModuleRejectCount > 0) else {
+            return
+        }
+        let concrete = ShadowrocketStatus(
+            routingMethod: status.routingMethod,
+            currentRuleFile: status.currentRuleFile,
+            claudeModuleRejectCount: status.claudeModuleRejectCount,
+            isDeferred: false
+        )
+        if let data = try? JSONEncoder().encode(concrete) {
+            userDefaults.set(data, forKey: cacheKey)
+        }
+    }
 }
 
 enum ShadowrocketAssets {
