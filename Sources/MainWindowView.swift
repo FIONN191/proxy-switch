@@ -888,6 +888,26 @@ struct MainWindowView: View {
 
                     Divider().background(EgoTheme.hairline)
 
+                    HStack(spacing: 6) {
+                        let tmSafe = !engine.snapshot.tokenMonitorClaudePollingEnabled
+                        Circle()
+                            .fill(tmSafe ? EgoTheme.green : EgoTheme.amber)
+                            .frame(width: 6, height: 6)
+                        Text(tmSafe ? "Token Monitor：已禁 Claude" : "Token Monitor 含 Claude")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(tmSafe ? EgoTheme.text2 : EgoTheme.amber)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if !tmSafe {
+                            Button("禁 Claude") {
+                                engine.disableTokenMonitorClaudePolling()
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                        }
+                    }
+
+                    Divider().background(EgoTheme.hairline)
+
                     HStack(spacing: 8) {
                         Button("pf 兜底目录") {
                             let fm = FileManager.default

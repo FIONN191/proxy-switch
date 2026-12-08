@@ -257,6 +257,7 @@ struct NetworkSnapshot: Codable, Equatable {
     let claudeCliPids: [Int32]
     let claudeDesktopPids: [Int32]
     let tokenMonitorPids: [Int32]
+    let tokenMonitorClaudePollingEnabled: Bool
     let anthropicSockets: [AnthropicSocketInfo]
     let protection: ProtectionLayerStatus
     let antifyIsIdle: Bool
@@ -286,8 +287,12 @@ struct NetworkSnapshot: Codable, Equatable {
         dnsServers.contains("172.18.0.2")
     }
 
+    var activeTokenMonitorRiskPids: [Int32] {
+        tokenMonitorClaudePollingEnabled ? tokenMonitorPids : []
+    }
+
     var hasClaudeProcessRunning: Bool {
-        !claudeCliPids.isEmpty || !claudeDesktopPids.isEmpty || !tokenMonitorPids.isEmpty
+        !claudeCliPids.isEmpty || !claudeDesktopPids.isEmpty || !activeTokenMonitorRiskPids.isEmpty
     }
 
     var isClaudeDesktopRunning: Bool {
@@ -302,7 +307,12 @@ struct NetworkSnapshot: Codable, Equatable {
         var items: [String] = []
         if !claudeCliPids.isEmpty { items.append("claude CLI (\(claudeCliPids.count))") }
         if !claudeDesktopPids.isEmpty { items.append("Claude Desktop (\(claudeDesktopPids.count))") }
-        if !tokenMonitorPids.isEmpty { items.append("Token Monitor (\(tokenMonitorPids.count))") }
+        if !tokenMonitorPids.isEmpty {
+            let tmLabel = tokenMonitorClaudePollingEnabled
+                ? "Token Monitor (\(tokenMonitorPids.count))"
+                : "Token Monitor (仅本地/无Claude)"
+            items.append(tmLabel)
+        }
         return items.isEmpty ? "全部未运行" : items.joined(separator: "、")
     }
 }

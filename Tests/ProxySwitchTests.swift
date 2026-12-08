@@ -629,6 +629,137 @@ func testXingyunOnscreenWindowAndButtonFilter() {
     print("PASS: testXingyunOnscreenWindowAndButtonFilter")
 }
 
+@MainActor
+private func testTokenMonitorClaudePollingParserAndAllowRule() {
+    let disabledByProviders = """
+    {
+      "limitsEnabled": true,
+      "limitProviders": "codex,antigravity,cursor",
+      "claudeCliFallbackEnabled": false,
+      "claudePrepaidBalanceEnabled": false
+    }
+    """.data(using: .utf8)!
+    expect(
+        !SystemProbe.parseTokenMonitorClaudePollingEnabled(from: disabledByProviders),
+        "Removing claude and disabling fallback/prepaid must mark Claude polling disabled"
+    )
+
+    let disabledMasterSwitch = """
+    {
+      "limitsEnabled": false,
+      "limitProviders": "claude,antigravity"
+    }
+    """.data(using: .utf8)!
+    expect(
+        !SystemProbe.parseTokenMonitorClaudePollingEnabled(from: disabledMasterSwitch),
+        "limitsEnabled=false must mark Claude polling disabled"
+    )
+
+    let enabledByProvider = """
+    {
+      "limitsEnabled": true,
+      "limitProviders": "claude,antigravity",
+      "claudeCliFallbackEnabled": false,
+      "claudePrepaidBalanceEnabled": false
+    }
+    """.data(using: .utf8)!
+    expect(
+        SystemProbe.parseTokenMonitorClaudePollingEnabled(from: enabledByProvider),
+        "Present claude provider must mark Claude polling enabled"
+    )
+
+    let enabledByFallback = """
+    {
+      "limitsEnabled": true,
+      "limitProviders": "antigravity",
+      "claudeCliFallbackEnabled": true,
+      "claudePrepaidBalanceEnabled": false
+    }
+    """.data(using: .utf8)!
+    expect(
+        SystemProbe.parseTokenMonitorClaudePollingEnabled(from: enabledByFallback),
+        "claudeCliFallbackEnabled=true must conservatively keep Claude polling enabled"
+    )
+
+    expect(
+        SystemProbe.parseTokenMonitorClaudePollingEnabled(from: Data("not-json".utf8)),
+        "Malformed JSON must conservatively default Claude polling enabled"
+    )
+
+    let apps = makeSampleApps()
+    let baseRecords = [
+        ProcessRecord(pid: 201, comm: "verge-mihomo", fullCommand: "verge-mihomo"),
+        ProcessRecord(pid: 777, comm: "Token Monitor", fullCommand: "/Applications/Token Monitor.app/Contents/MacOS/Token Monitor"),
+    ]
+
+    let allowedSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["io.github.clash-verge-rev.clash-verge-rev": [200]],
+        processRecords: baseRecords,
+        connectedVpnServices: [],
+        utunInterfaces: [UtunInterfaceInfo(name: "utun3", ipv4: "198.18.0.1", isUp: true)],
+        systemProxy: SystemProxyState(httpEnabled: true, httpsEnabled: true, socksEnabled: true, pacEnabled: false, httpHost: "127.0.0.1", httpPort: 7897, socksHost: "127.0.0.1", socksPort: 7897),
+        dnsServers: [],
+        anthropicSockets: [],
+        protection: ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10),
+        antifyIsIdle: false,
+        ignoreIdleAntify: true,
+        tokenMonitorClaudePollingEnabled: false
+    ))
+    expect(allowedSnap.verdict == .generalProtected, "Clash Verge with disabled TM Claude polling should remain generalProtected")
+    expect(!allowedSnap.hasClaudeProcessRunning, "hasClaudeProcessRunning must exclude TM when Claude polling is disabled")
+    expect(allowedSnap.activeTokenMonitorRiskPids.isEmpty, "activeTokenMonitorRiskPids must be empty when disabled")
+    expect(allowedSnap.claudeProcessSummary.contains("仅本地/无Claude"), "Summary should note TM is local/no-Claude")
+
+    let leakBlockedSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["io.github.clash-verge-rev.clash-verge-rev": [200]],
+        processRecords: baseRecords,
+        connectedVpnServices: [],
+        utunInterfaces: [UtunInterfaceInfo(name: "utun3", ipv4: "198.18.0.1", isUp: true)],
+        systemProxy: SystemProxyState(httpEnabled: true, httpsEnabled: true, socksEnabled: true, pacEnabled: false, httpHost: "127.0.0.1", httpPort: 7897, socksHost: "127.0.0.1", socksPort: 7897),
+        dnsServers: [],
+        anthropicSockets: [AnthropicSocketInfo(localAddress: "192.168.1.50.54321", remoteAddress: "160.79.104.10.443", pid: 777, isDirectPhysical: true)],
+        protection: ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10),
+        antifyIsIdle: false,
+        ignoreIdleAntify: true,
+        tokenMonitorClaudePollingEnabled: false
+    ))
+    expect(leakBlockedSnap.verdict == .attention, "Real physical direct Anthropic socket must ALWAYS trigger attention even when TM Claude polling is off")
+
+    let pollingEnabledSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["io.github.clash-verge-rev.clash-verge-rev": [200]],
+        processRecords: baseRecords,
+        connectedVpnServices: [],
+        utunInterfaces: [UtunInterfaceInfo(name: "utun3", ipv4: "198.18.0.1", isUp: true)],
+        systemProxy: SystemProxyState(httpEnabled: true, httpsEnabled: true, socksEnabled: true, pacEnabled: false, httpHost: "127.0.0.1", httpPort: 7897, socksHost: "127.0.0.1", socksPort: 7897),
+        dnsServers: [],
+        anthropicSockets: [],
+        protection: ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10),
+        antifyIsIdle: false,
+        ignoreIdleAntify: true,
+        tokenMonitorClaudePollingEnabled: true
+    ))
+    expect(pollingEnabledSnap.verdict == .attention, "TM with active Claude polling must still trigger attention under non-Xingyun proxy")
+    expect(pollingEnabledSnap.activeTokenMonitorRiskPids == [777], "activeTokenMonitorRiskPids must include TM PID when polling enabled")
+
+    let xingyunEngine = SwitchEngine(
+        installedApps: apps,
+        executor: MockSystemExecutor(),
+        snapshotProvider: { _, _ in allowedSnap },
+        startPolling: false
+    )
+    xingyunEngine.dryRunMode = true
+    xingyunEngine.requestSwitch(to: nil)
+    expect(xingyunEngine.pendingGate == nil, "Gate must NOT trigger for TM alone when Claude polling is disabled")
+
+    print("PASS: testTokenMonitorClaudePollingParserAndAllowRule")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -647,6 +778,7 @@ enum ProxySwitchTestRunner {
         testOnDemandShadowrocketCacheAndDeferredState()
         testClaudeToggleLaunchGuardAndStop()
         testXingyunOnscreenWindowAndButtonFilter()
+        testTokenMonitorClaudePollingParserAndAllowRule()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }

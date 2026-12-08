@@ -309,7 +309,7 @@ final class SwitchEngine: ObservableObject {
                 targetApp: target,
                 claudeCliPids: snap.claudeCliPids,
                 claudeDesktopPids: snap.claudeDesktopPids,
-                tokenMonitorPids: snap.tokenMonitorPids
+                tokenMonitorPids: snap.activeTokenMonitorRiskPids
             )
             appendLog(.warn, "安全门禁拦截：切向「\(target?.name ?? "纯直连")」前仍有 Claude / Token Monitor 在运行。")
             return
@@ -418,8 +418,8 @@ final class SwitchEngine: ObservableObject {
         for pid in snap.claudeCliPids {
             executor.sendSigterm(pid: pid)
         }
-        if !snap.tokenMonitorPids.isEmpty {
-            executor.terminateApp(bundleId: "com.tokenmonitor.app", pids: snap.tokenMonitorPids)
+        if !snap.activeTokenMonitorRiskPids.isEmpty {
+            executor.terminateApp(bundleId: "com.javis.tokenmonitor", pids: snap.activeTokenMonitorRiskPids)
         }
         appendLog(.ok, "已发送退出信号给全部运行中的 Claude 相关进程。")
         scheduleDelayedRefreshes()
@@ -443,6 +443,47 @@ final class SwitchEngine: ObservableObject {
         pendingDirtyProxyFix = false
         appendLog(.ok, "已清理 Wi-Fi 系统代理设置。")
         refreshNow()
+    }
+
+    func disableTokenMonitorClaudePolling() {
+        if dryRunMode {
+            appendLog(.info, "[演练模式] 将关闭 Token Monitor 的 Claude 额度轮询，保留 Antigravity 监控。")
+            return
+        }
+        let fm = FileManager.default
+        let settingsURL = fm.homeDirectoryForCurrentUser.appendingPathComponent(SystemProbe.tokenMonitorSettingsRelPath)
+        guard fm.fileExists(atPath: settingsURL.path) else {
+            appendLog(.warn, "未找到 Token Monitor 配置文件，请先至少启动过一次 Token Monitor。")
+            return
+        }
+        do {
+            let rawData = try Data(contentsOf: settingsURL)
+            guard var obj = try JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
+                appendLog(.error, "Token Monitor settings.json 格式异常，未作修改。")
+                return
+            }
+            let backupURL = URL(fileURLWithPath: settingsURL.path + ".bak-pre-claude-off")
+            if !fm.fileExists(atPath: backupURL.path) {
+                try? rawData.write(to: backupURL, options: .atomic)
+            }
+            let rawProviders = (obj["limitProviders"] as? String) ?? ""
+            let filtered = rawProviders
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0.lowercased() != "claude" }
+            obj["limitProviders"] = filtered.joined(separator: ",")
+            obj["claudeCliFallbackEnabled"] = false
+            obj["claudePrepaidBalanceEnabled"] = false
+            let outData = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+            try outData.write(to: settingsURL, options: .atomic)
+            let runningNote = snapshot.tokenMonitorPids.isEmpty
+                ? "之后可在任意节点安全开启 Token Monitor。"
+                : "请重启一次 Token Monitor 使新配置生效。"
+            appendLog(.ok, "已禁用 Token Monitor 的 Claude 额度轮询（保留 Antigravity 等监控）。\(runningNote)")
+            refreshNow()
+        } catch {
+            appendLog(.error, "修改 Token Monitor 配置失败：\(error.localizedDescription)")
+        }
     }
 
     func prepareShadowrocketOffline() {
@@ -507,8 +548,8 @@ final class SwitchEngine: ObservableObject {
 
             if quitClaudeFirst {
                 await self.updateStatus("第 1/4 步：优雅退出 Claude 与 Token Monitor...")
-                if !currentSnap.tokenMonitorPids.isEmpty {
-                    exec.terminateApp(bundleId: "com.tokenmonitor.app", pids: currentSnap.tokenMonitorPids)
+                if !currentSnap.activeTokenMonitorRiskPids.isEmpty {
+                    exec.terminateApp(bundleId: "com.javis.tokenmonitor", pids: currentSnap.activeTokenMonitorRiskPids)
                 }
                 if !currentSnap.claudeDesktopPids.isEmpty {
                     exec.terminateApp(bundleId: "com.anthropic.claudefordesktop", pids: currentSnap.claudeDesktopPids)

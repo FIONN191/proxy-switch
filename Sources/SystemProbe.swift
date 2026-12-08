@@ -15,6 +15,37 @@ struct EvaluationInput {
     let protection: ProtectionLayerStatus
     let antifyIsIdle: Bool
     let ignoreIdleAntify: Bool
+    let tokenMonitorClaudePollingEnabled: Bool
+
+    init(
+        timestamp: Date,
+        installedApps: [ProxyAppProfile],
+        runningGuiBundleIds: [String: [Int32]],
+        processRecords: [ProcessRecord],
+        connectedVpnServices: Set<String>,
+        utunInterfaces: [UtunInterfaceInfo],
+        systemProxy: SystemProxyState,
+        dnsServers: [String],
+        anthropicSockets: [AnthropicSocketInfo],
+        protection: ProtectionLayerStatus,
+        antifyIsIdle: Bool,
+        ignoreIdleAntify: Bool,
+        tokenMonitorClaudePollingEnabled: Bool = true
+    ) {
+        self.timestamp = timestamp
+        self.installedApps = installedApps
+        self.runningGuiBundleIds = runningGuiBundleIds
+        self.processRecords = processRecords
+        self.connectedVpnServices = connectedVpnServices
+        self.utunInterfaces = utunInterfaces
+        self.systemProxy = systemProxy
+        self.dnsServers = dnsServers
+        self.anthropicSockets = anthropicSockets
+        self.protection = protection
+        self.antifyIsIdle = antifyIsIdle
+        self.ignoreIdleAntify = ignoreIdleAntify
+        self.tokenMonitorClaudePollingEnabled = tokenMonitorClaudePollingEnabled
+    }
 }
 
 enum SnapshotEvaluator {
@@ -119,6 +150,13 @@ enum SnapshotEvaluator {
         let headline: String
         let detail: String
 
+        let activeTokenMonitorRiskPids = input.tokenMonitorClaudePollingEnabled ? tokenMonitorPids : []
+        let tmSlashNote = input.tokenMonitorClaudePollingEnabled ? " / Token Monitor" : ""
+        let tmAndNote = input.tokenMonitorClaudePollingEnabled ? "与 Token Monitor" : ""
+        let tmSafeSuffix = (!tokenMonitorPids.isEmpty && !input.tokenMonitorClaudePollingEnabled)
+            ? "（Token Monitor 已禁 Claude 轮询，可安全监测 Antigravity）"
+            : ""
+
         if !conflictAppIds.isEmpty {
             let names = conflictAppIds.compactMap { id in
                 appStatuses.first(where: { $0.profile.id == id })?.profile.name
@@ -129,7 +167,7 @@ enum SnapshotEvaluator {
         } else if directLeakCount > 0 {
             verdict = .attention
             headline = "警告：检测到 \(directLeakCount) 条物理网卡直连 Anthropic 连接"
-            detail = "请先退出 Claude / Token Monitor，确认星云就绪后再重开，避免旧长连接残留泄露真实 IP。"
+            detail = "请先退出 Claude\(tmSlashNote)，确认星云就绪后再重开，避免旧长连接残留泄露真实 IP。"
         } else if dirtyProxyWithXingyun {
             verdict = .attention
             headline = "警告：星云运行时存在残留系统代理"
@@ -146,7 +184,7 @@ enum SnapshotEvaluator {
             }
         } else if let activeId = activeAppId,
                   let activeProfile = appStatuses.first(where: { $0.profile.id == activeId })?.profile {
-            let claudeRunning = !claudeCliPids.isEmpty || !claudeDesktopPids.isEmpty || !tokenMonitorPids.isEmpty
+            let claudeRunning = !claudeCliPids.isEmpty || !claudeDesktopPids.isEmpty || !activeTokenMonitorRiskPids.isEmpty
             if activeProfile.role == .generalBlocked {
                 let rejectCount = activeProfile.id == "clash-verge"
                     ? input.protection.clashVergeRejectCount
@@ -154,11 +192,11 @@ enum SnapshotEvaluator {
                 if rejectCount >= 10 && !claudeRunning {
                     verdict = .generalProtected
                     headline = "\(activeProfile.name) 运行中 · 已屏蔽 Claude (\(rejectCount) 条 REJECT)"
-                    detail = "所有 Anthropic/Claude 流量将在本地被 REJECT 拦截，可放心使用其他节点。"
+                    detail = "所有 Anthropic/Claude 流量将在本地被 REJECT 拦截，可放心使用其他节点。\(tmSafeSuffix)"
                 } else if claudeRunning {
                     verdict = .attention
                     headline = "\(activeProfile.name) 运行中，但检测到 Claude 相关进程仍在运行"
-                    detail = "建议立即退出 Claude / Token Monitor；如需使用 Claude 请切回星云加速器。"
+                    detail = "建议立即退出 Claude\(tmSlashNote)；如需使用 Claude 请切回星云加速器。"
                 } else {
                     verdict = .generalUnprotected
                     headline = "\(activeProfile.name) 运行中 · 拦截规则不足 10 条（当前 \(rejectCount) 条）"
@@ -169,11 +207,11 @@ enum SnapshotEvaluator {
                 if claudeRunning {
                     verdict = .attention
                     headline = "Shadowrocket 运行中且检测到 Claude 相关进程未退出"
-                    detail = "请立刻退出 Claude 与 Token Monitor；如需使用 Claude 请切回星云加速器。"
+                    detail = "请立刻退出 Claude\(tmAndNote)；如需使用 Claude 请切回星云加速器。"
                 } else if sr.isProtected {
                     verdict = .generalProtected
                     headline = "Shadowrocket 运行中 · 国内外分流 + 已屏蔽 Claude (\(sr.claudeModuleRejectCount)/8)"
-                    detail = "当前处于「配置 (Config)」分流模式且已启用防 Claude 规则，可安全走其他节点。"
+                    detail = "当前处于「配置 (Config)」分流模式且已启用防 Claude 规则，可安全走其他节点。\(tmSafeSuffix)"
                 } else if !sr.isSplitRouting {
                     verdict = .generalUnprotected
                     headline = "Shadowrocket 当前为 \(sr.routingMethod) 模式（未启用国内外分流与拦截规则）"
@@ -187,18 +225,18 @@ enum SnapshotEvaluator {
                 if claudeRunning {
                     verdict = .attention
                     headline = "\(activeProfile.name) 运行中且 Claude 未退出"
-                    detail = "该代理未单独配置 Claude REJECT 规则，请立刻退出 Claude 与 Token Monitor！"
+                    detail = "该代理未单独配置 Claude REJECT 规则，请立刻退出 Claude\(tmAndNote)！"
                 } else {
                     verdict = .generalUnprotected
                     headline = "\(activeProfile.name) 运行中 · 请勿开启 Claude"
-                    detail = "该代理为通用线路，切回星云加速器并确认绿灯后再使用 Claude。"
+                    detail = "该代理为通用线路，切回星云加速器并确认绿灯后再使用 Claude。\(tmSafeSuffix)"
                 }
             }
         } else {
             verdict = .directClean
             let pfNote = input.protection.pfAnchorInstalled ? "macOS pf 物理网卡兜底已开启" : "pf 物理网卡兜底未安装"
             headline = "当前无活跃代理（纯直连状态）"
-            detail = "\(pfNote)。打开任意代理前确认 Claude / Token Monitor 已处于关闭状态。"
+            detail = "\(pfNote)。打开任意代理前确认 Claude\(tmSlashNote) 已处于关闭状态。\(tmSafeSuffix)"
         }
 
         return NetworkSnapshot(
@@ -211,6 +249,7 @@ enum SnapshotEvaluator {
             claudeCliPids: claudeCliPids,
             claudeDesktopPids: claudeDesktopPids,
             tokenMonitorPids: tokenMonitorPids,
+            tokenMonitorClaudePollingEnabled: input.tokenMonitorClaudePollingEnabled,
             anthropicSockets: input.anthropicSockets,
             protection: input.protection,
             antifyIsIdle: input.antifyIsIdle,
@@ -261,6 +300,7 @@ enum SystemProbe {
         let shadowrocketRunning = !(bundlePids["com.liguangming.Shadowrocket"] ?? []).isEmpty
             || connectedVpn.contains("Shadowrocket")
         let protection = readProtectionLayerStatus(probeShadowrocketContainer: shadowrocketRunning)
+        let tmClaudePollingEnabled = readTokenMonitorClaudePollingEnabled()
 
         let input = EvaluationInput(
             timestamp: Date(),
@@ -274,7 +314,8 @@ enum SystemProbe {
             anthropicSockets: sockets,
             protection: protection,
             antifyIsIdle: antifyIdle,
-            ignoreIdleAntify: ignoreIdleAntify
+            ignoreIdleAntify: ignoreIdleAntify,
+            tokenMonitorClaudePollingEnabled: tmClaudePollingEnabled
         )
         return SnapshotEvaluator.evaluate(input: input)
     }
@@ -438,6 +479,38 @@ enum SystemProbe {
             return true
         }
         return false
+    }
+
+    static let tokenMonitorSettingsRelPath = "Library/Application Support/Token Monitor/settings.json"
+
+    static func parseTokenMonitorClaudePollingEnabled(from data: Data) -> Bool {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return true
+        }
+        if let limitsEnabled = obj["limitsEnabled"] as? Bool, !limitsEnabled {
+            return false
+        }
+        guard let rawProviders = obj["limitProviders"] as? String else {
+            return true
+        }
+        let providers = Set(
+            rawProviders
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let claudeInProviders = providers.contains("claude")
+        let cliFallback = (obj["claudeCliFallbackEnabled"] as? Bool) ?? true
+        let prepaidBalance = (obj["claudePrepaidBalanceEnabled"] as? Bool) ?? true
+        return claudeInProviders || cliFallback || prepaidBalance
+    }
+
+    static func readTokenMonitorClaudePollingEnabled() -> Bool {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(tokenMonitorSettingsRelPath)
+        guard let data = try? Data(contentsOf: url) else {
+            return true
+        }
+        return parseTokenMonitorClaudePollingEnabled(from: data)
     }
 
     static func readProtectionLayerStatus(probeShadowrocketContainer: Bool = false) -> ProtectionLayerStatus {
