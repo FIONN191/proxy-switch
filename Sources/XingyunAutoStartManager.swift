@@ -673,6 +673,16 @@ final class XingyunAutoStartManager: ObservableObject {
         return false
     }
 
+    nonisolated static func readVisibleXingyunNodeName(guiPids: [Int32]) -> String? {
+        guard AXIsProcessTrusted(),
+              let pid = guiPids.first,
+              findOnscreenXingyunMainWindowBounds() != nil else {
+            return nil
+        }
+        let texts = collectStaticTexts(pid: pid)
+        return XingyunNodeEvaluator.extractWindowNodeName(from: texts)
+    }
+
     nonisolated private static func collectStaticTexts(pid: pid_t) -> [String] {
         let appEl = AXUIElementCreateApplication(pid)
         let elements = flattenAXTree(roots: [appEl], maxDepth: 9)

@@ -88,7 +88,7 @@ struct MainWindowView: View {
                 .help("开启后点击切换只输出模拟步骤，不会退出或启动任何真实软件。")
 
                 Button("立即体检") {
-                    engine.refreshNow()
+                    engine.refreshNow(forceNodeProbe: true)
                 }
                 .buttonStyle(EgoHeroInvertedPillStyle())
             }
@@ -494,6 +494,48 @@ struct MainWindowView: View {
             .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.red.opacity(0.35), lineWidth: 1))
         }
 
+        let nodeCheck = engine.snapshot.xingyunNodeCheck
+        if engine.snapshot.activeAppId == "xingyun" && nodeCheck.blocksClaudeSafe && nodeCheck.verdict != .verifying {
+            let isMismatch = (nodeCheck.verdict == .mismatch)
+            let accent = isMismatch ? EgoTheme.red : EgoTheme.amber
+            HStack(spacing: 12) {
+                Circle().fill(accent).frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        isMismatch
+                            ? "星云当前节点不匹配已锁定的 Claude 专属节点"
+                            : (nodeCheck.verdict == .unpinned ? "星云尚未锁定 Claude 专属节点" : "星云出口节点核验失败")
+                    )
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(EgoTheme.text0)
+                    Text(
+                        nodeCheck.verdict == .unpinned
+                            ? "为防止在星云中误切其他节点导致串 IP，请切到「澳洲-住宅 1」后点击右侧锁定当前出口。"
+                            : "\(nodeCheck.reason)。切回专属节点并核验绿灯前，开启 Claude 将被自动拦截。"
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundColor(EgoTheme.text2)
+                }
+                Spacer()
+                if nodeCheck.verdict == .unpinned {
+                    Button(engine.isPinningXingyunNode ? "探测中…" : "锁定当前节点") {
+                        engine.pinCurrentXingyunNode()
+                    }
+                    .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                    .disabled(engine.isPinningXingyunNode)
+                } else {
+                    Button("立即复核") {
+                        engine.refreshNow(forceNodeProbe: true)
+                    }
+                    .buttonStyle(EgoOutlinePillButtonStyle(compact: true, danger: isMismatch))
+                }
+            }
+            .padding(12)
+            .background(accent.opacity(0.09))
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(accent.opacity(0.40), lineWidth: 1))
+        }
+
         if engine.pendingDirtyProxyFix || engine.snapshot.dirtySystemProxyWithXingyun {
             HStack(spacing: 12) {
                 Circle().fill(EgoTheme.amber).frame(width: 9, height: 9)
@@ -629,7 +671,7 @@ struct MainWindowView: View {
     private var xingyunAutoStartSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("星云开机自启 & 自动连接")
+                Text("星云专属节点锁定 & 开机自启")
                     .font(.system(size: 14, weight: .semibold))
                     .fontWidth(.expanded)
                     .foregroundColor(EgoTheme.blue8)
@@ -672,45 +714,123 @@ struct MainWindowView: View {
                 return EgoTheme.text2
             }()
 
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Toggle(isOn: $xingyunAutoStart.autoStartAndConnectEnabled) {
-                        Text("开机自动启动并连接星云（切回星云时亦自动点连接）")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(EgoTheme.text1)
+            let nodeCheck = engine.snapshot.xingyunNodeCheck
+            let pinnedNode = nodeCheck.pinnedNode ?? XingyunNodeMonitor.shared.pinnedNode
+            let nodeLineColor: Color = {
+                if !engine.enforceXingyunNodeLock { return EgoTheme.text3 }
+                switch nodeCheck.verdict {
+                case .matched: return EgoTheme.greenDark
+                case .mismatch: return EgoTheme.red
+                case .unpinned, .probeFailed: return EgoTheme.amber
+                case .verifying: return EgoTheme.blue5
+                case .notApplicable: return pinnedNode == nil ? EgoTheme.amber : EgoTheme.text2
+                }
+            }()
+            let nodeLineText: String = {
+                if !engine.enforceXingyunNodeLock {
+                    return "节点严格校验已关闭（不推荐：星云切任意节点都会亮绿灯）"
+                }
+                if let pinned = pinnedNode {
+                    switch nodeCheck.verdict {
+                    case .matched:
+                        return "已命中：\(pinned.shortSummary)"
+                    case .mismatch:
+                        return "不匹配：\(nodeCheck.reason)"
+                    case .verifying:
+                        return "正在核验出口… 锁定：\(pinned.shortSummary)"
+                    case .probeFailed:
+                        return "核验失败：\(nodeCheck.reason)"
+                    case .unpinned, .notApplicable:
+                        return "已锁定专属节点：\(pinned.shortSummary)"
                     }
-                    .toggleStyle(.checkbox)
+                }
+                return "未锁定：请在星云切到「澳洲-住宅 1」连接后点右侧「锁定当前节点」"
+            }()
 
-                    Text(xingyunAutoStart.statusDetail)
-                        .font(.system(size: 11))
-                        .foregroundColor(statusColor)
-                        .lineLimit(2)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Toggle(isOn: $engine.enforceXingyunNodeLock) {
+                            Text("仅允许已锁定的星云节点亮绿灯（切到其他节点自动告警并拦截 Claude）")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(EgoTheme.text1)
+                        }
+                        .toggleStyle(.checkbox)
+
+                        Text(nodeLineText)
+                            .font(.system(size: 11))
+                            .foregroundColor(nodeLineColor)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        if pinnedNode == nil && engine.snapshot.activeAppId == "xingyun" {
+                            Button(engine.isPinningXingyunNode ? "探测中…" : "锁定当前节点") {
+                                engine.pinCurrentXingyunNode()
+                            }
+                            .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
+                            .disabled(engine.isPinningXingyunNode)
+                        } else {
+                            Button(engine.isPinningXingyunNode ? "探测中…" : (pinnedNode == nil ? "锁定当前节点" : "重锁当前")) {
+                                engine.pinCurrentXingyunNode()
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                            .disabled(engine.isPinningXingyunNode)
+                        }
+
+                        if engine.snapshot.activeAppId == "xingyun" {
+                            Button("复核") {
+                                engine.refreshNow(forceNodeProbe: true)
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                        }
+                    }
                 }
 
-                Spacer(minLength: 8)
+                Divider().background(EgoTheme.hairline)
 
-                HStack(spacing: 8) {
-                    if !xingyunAutoStart.accessibilityGranted {
-                        Button("授权辅助功能") {
-                            xingyunAutoStart.requestAccessibilityPermission()
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Toggle(isOn: $xingyunAutoStart.autoStartAndConnectEnabled) {
+                            Text("开机自动启动并连接星云（切回星云时亦自动点连接）")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(EgoTheme.text1)
+                        }
+                        .toggleStyle(.checkbox)
+
+                        Text(xingyunAutoStart.statusDetail)
+                            .font(.system(size: 11))
+                            .foregroundColor(statusColor)
+                            .lineLimit(2)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 8) {
+                        if !xingyunAutoStart.accessibilityGranted {
+                            Button("授权辅助功能") {
+                                xingyunAutoStart.requestAccessibilityPermission()
+                            }
+                            .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                        }
+
+                        Button(xingyunAutoStart.isConnecting ? "连接中…" : "立即自动连接") {
+                            let ignoreIdle = engine.ignoreIdleAntify
+                            let dryRun = engine.dryRunMode
+                            xingyunAutoStart.performAutoConnect(
+                                trigger: "手动连接",
+                                dryRun: dryRun,
+                                waitForNetwork: false,
+                                snapshotProvider: {
+                                    SystemProbe.collect(installedApps: ProxyCatalog.installedApps(), ignoreIdleAntify: ignoreIdle)
+                                }
+                            )
                         }
                         .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
+                        .disabled(xingyunAutoStart.isConnecting)
                     }
-
-                    Button(xingyunAutoStart.isConnecting ? "连接中…" : "立即自动连接") {
-                        let ignoreIdle = engine.ignoreIdleAntify
-                        let dryRun = engine.dryRunMode
-                        xingyunAutoStart.performAutoConnect(
-                            trigger: "手动连接",
-                            dryRun: dryRun,
-                            waitForNetwork: false,
-                            snapshotProvider: {
-                                SystemProbe.collect(installedApps: ProxyCatalog.installedApps(), ignoreIdleAntify: ignoreIdle)
-                            }
-                        )
-                    }
-                    .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
-                    .disabled(xingyunAutoStart.isConnecting)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

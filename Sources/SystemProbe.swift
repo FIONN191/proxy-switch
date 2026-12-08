@@ -16,6 +16,7 @@ struct EvaluationInput {
     let antifyIsIdle: Bool
     let ignoreIdleAntify: Bool
     let tokenMonitorClaudePollingEnabled: Bool
+    let xingyunNodeCheck: XingyunNodeCheckStatus
 
     init(
         timestamp: Date,
@@ -30,7 +31,8 @@ struct EvaluationInput {
         protection: ProtectionLayerStatus,
         antifyIsIdle: Bool,
         ignoreIdleAntify: Bool,
-        tokenMonitorClaudePollingEnabled: Bool = true
+        tokenMonitorClaudePollingEnabled: Bool = true,
+        xingyunNodeCheck: XingyunNodeCheckStatus = .notApplicable
     ) {
         self.timestamp = timestamp
         self.installedApps = installedApps
@@ -45,6 +47,530 @@ struct EvaluationInput {
         self.antifyIsIdle = antifyIsIdle
         self.ignoreIdleAntify = ignoreIdleAntify
         self.tokenMonitorClaudePollingEnabled = tokenMonitorClaudePollingEnabled
+        self.xingyunNodeCheck = xingyunNodeCheck
+    }
+}
+
+enum XingyunNodeEvaluator {
+    nonisolated static func ipv4Subnet24(of ip: String) -> String? {
+        let parts = ip.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        for part in parts {
+            guard UInt8(part) != nil else { return nil }
+        }
+        return "\(parts[0]).\(parts[1]).\(parts[2])."
+    }
+
+    nonisolated static func parseGeoIPResponse(
+        data: Data,
+        routeEpoch: String,
+        windowNodeName: String? = nil,
+        now: Date = Date()
+    ) -> XingyunExitObservation? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let success = obj["success"] as? Bool, !success {
+            return nil
+        }
+        guard let rawIP = obj["ip"] as? String else { return nil }
+        let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty else { return nil }
+
+        let rawCC: String = {
+            if let cc = obj["country_code"] as? String, !cc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return cc
+            }
+            if let c = obj["country"] as? String, c.trimmingCharacters(in: .whitespacesAndNewlines).count == 2 {
+                return c
+            }
+            return ""
+        }()
+        let countryCode = rawCC.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !countryCode.isEmpty else { return nil }
+
+        let country = ((obj["country"] as? String) ?? countryCode).trimmingCharacters(in: .whitespacesAndNewlines)
+        let city = ((obj["city"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let connection = obj["connection"] as? [String: Any]
+
+        var asn: Int? = (obj["asn"] as? Int) ?? (connection?["asn"] as? Int)
+        if asn == nil, let asnStr = obj["asn"] as? String {
+            asn = Int(asnStr.replacingOccurrences(of: "AS", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces))
+        }
+        if asn == nil, let orgStr = obj["org"] as? String {
+            let trimmed = orgStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.uppercased().hasPrefix("AS") {
+                let token = trimmed.dropFirst(2).prefix(while: { $0.isNumber })
+                asn = Int(token)
+            }
+        }
+
+        var rawOrg = (obj["isp"] as? String)
+            ?? (connection?["isp"] as? String)
+            ?? (obj["organization"] as? String)
+            ?? (obj["org"] as? String)
+            ?? (connection?["org"] as? String)
+            ?? ""
+        rawOrg = rawOrg.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawOrg.uppercased().hasPrefix("AS"),
+           let spaceIdx = rawOrg.firstIndex(of: " ") {
+            let prefixDigits = rawOrg[rawOrg.index(rawOrg.startIndex, offsetBy: 2)..<spaceIdx]
+            if !prefixDigits.isEmpty && prefixDigits.allSatisfy({ $0.isNumber }) {
+                rawOrg = String(rawOrg[rawOrg.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        let cleanNodeName = windowNodeName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return XingyunExitObservation(
+            ip: ip,
+            countryCode: countryCode,
+            country: country,
+            city: city,
+            asn: asn,
+            org: rawOrg,
+            windowNodeName: (cleanNodeName?.isEmpty == false) ? cleanNodeName : nil,
+            routeEpoch: routeEpoch,
+            observedAt: now
+        )
+    }
+
+    nonisolated static func extractWindowNodeName(from texts: [String]) -> String? {
+        let cleaned = texts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let headers = Set(["node selection", "节点选择", "选择节点", "线路选择"])
+        let stopMarkers = Set(["app selection", "accelerate all apps", "smart bypass", "auto start", "应用选择", "全局加速", "智能分流"])
+
+        for idx in cleaned.indices {
+            let lower = cleaned[idx].lowercased()
+            guard headers.contains(lower) else { continue }
+            let upperBound = min(cleaned.count, idx + 5)
+            for j in (idx + 1)..<upperBound {
+                let candidate = stripLeadingFlagEmojis(cleaned[j])
+                let candLower = candidate.lowercased()
+                if candidate.isEmpty || headers.contains(candLower) { continue }
+                if stopMarkers.contains(candLower) || candLower.hasPrefix("status:") || candLower.hasPrefix("状态") {
+                    break
+                }
+                if candidate.count >= 2 && candidate.count <= 64 {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func stripLeadingFlagEmojis(_ text: String) -> String {
+        var scalars = text.unicodeScalars[...]
+        while let first = scalars.first {
+            let v = first.value
+            let isRegionalIndicator = (0x1F1E6...0x1F1FF).contains(v)
+            let isSpaceOrControl = CharacterSet.whitespacesAndNewlines.contains(first) || v == 0xFE0F || v == 0x200D
+            if isRegionalIndicator || isSpaceOrControl {
+                scalars = scalars.dropFirst()
+            } else {
+                break
+            }
+        }
+        return String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated static func normalizeNodeName(_ raw: String) -> String {
+        stripLeadingFlagEmojis(raw)
+            .lowercased()
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    nonisolated static func evaluate(
+        enforceLock: Bool,
+        pinned: PinnedXingyunNode?,
+        observed: XingyunExitObservation?,
+        isProbing: Bool,
+        probeError: String?,
+        windowNodeName: String? = nil
+    ) -> XingyunNodeCheckStatus {
+        guard enforceLock else {
+            return XingyunNodeCheckStatus(
+                verdict: .notApplicable,
+                enforceLock: false,
+                pinnedNode: pinned,
+                observed: observed,
+                reason: "星云节点锁定已关闭"
+            )
+        }
+        guard let pinned = pinned else {
+            return XingyunNodeCheckStatus(
+                verdict: .unpinned,
+                enforceLock: true,
+                pinnedNode: nil,
+                observed: observed,
+                reason: "尚未锁定 Claude 专属星云节点"
+            )
+        }
+
+        let liveNodeName = windowNodeName ?? observed?.windowNodeName
+        if let expectedName = pinned.expectedWindowNodeName, !expectedName.isEmpty,
+           let liveName = liveNodeName, !liveName.isEmpty {
+            if normalizeNodeName(liveName) != normalizeNodeName(expectedName) {
+                return XingyunNodeCheckStatus(
+                    verdict: .mismatch,
+                    enforceLock: true,
+                    pinnedNode: pinned,
+                    observed: observed,
+                    reason: "星云窗口节点为「\(liveName)」，与锁定的「\(expectedName)」不一致"
+                )
+            }
+        }
+
+        if isProbing {
+            return XingyunNodeCheckStatus(
+                verdict: .verifying,
+                enforceLock: true,
+                pinnedNode: pinned,
+                observed: observed,
+                reason: "正在核验星云当前出口 IP 与运营商..."
+            )
+        }
+
+        guard let observed = observed else {
+            return XingyunNodeCheckStatus(
+                verdict: .probeFailed,
+                enforceLock: true,
+                pinnedNode: pinned,
+                observed: nil,
+                reason: probeError ?? "无法核验星云出口 IP，请点「立即体检」重试"
+            )
+        }
+
+        if observed.countryCode.uppercased() != pinned.expectedCountryCode.uppercased() {
+            return XingyunNodeCheckStatus(
+                verdict: .mismatch,
+                enforceLock: true,
+                pinnedNode: pinned,
+                observed: observed,
+                reason: "出口地区为 \(observed.countryCode)（\(observed.ip)），与锁定的 \(pinned.expectedCountryCode) 不一致"
+            )
+        }
+
+        if let expectedASN = pinned.expectedASN, let observedASN = observed.asn {
+            if expectedASN != observedASN {
+                return XingyunNodeCheckStatus(
+                    verdict: .mismatch,
+                    enforceLock: true,
+                    pinnedNode: pinned,
+                    observed: observed,
+                    reason: "出口运营商 AS\(observedASN)（\(observed.org)）与锁定的 AS\(expectedASN) 不一致"
+                )
+            }
+        } else if !pinned.expectedOrg.isEmpty && !observed.org.isEmpty {
+            let expFirst = pinned.expectedOrg.lowercased().split(separator: " ").first.map(String.init) ?? ""
+            let obsLower = observed.org.lowercased()
+            if !expFirst.isEmpty && !obsLower.contains(expFirst) {
+                return XingyunNodeCheckStatus(
+                    verdict: .mismatch,
+                    enforceLock: true,
+                    pinnedNode: pinned,
+                    observed: observed,
+                    reason: "出口运营商「\(observed.org)」与锁定的「\(pinned.expectedOrg)」不一致"
+                )
+            }
+        }
+
+        let exactIPMatch = observed.ip == pinned.expectedIP
+        let subnet24Match: Bool = {
+            guard let expectedSub = pinned.expectedSubnet24,
+                  let observedSub = ipv4Subnet24(of: observed.ip) else {
+                return false
+            }
+            return expectedSub == observedSub
+        }()
+        if !exactIPMatch && !subnet24Match {
+            return XingyunNodeCheckStatus(
+                verdict: .mismatch,
+                enforceLock: true,
+                pinnedNode: pinned,
+                observed: observed,
+                reason: "出口 IP \(observed.ip) 不在锁定的 \(pinned.expectedIP)（/24 网段）内"
+            )
+        }
+
+        let matchNote = exactIPMatch ? "IP 精确匹配" : "同 /24 网段与同运营商匹配"
+        return XingyunNodeCheckStatus(
+            verdict: .matched,
+            enforceLock: true,
+            pinnedNode: pinned,
+            observed: observed,
+            reason: "已命中专属节点（\(matchNote)）"
+        )
+    }
+}
+
+final class XingyunNodeMonitor: @unchecked Sendable {
+    static let shared = XingyunNodeMonitor()
+    private static let enforceKey = "ProxySwitch.enforceXingyunNodeLock"
+    private static let pinnedNodeKey = "ProxySwitch.pinnedXingyunNode"
+    private static let nbappInfoRelPath = "Library/Application Support/nbapp/info"
+    private static let probeEndpoints = [
+        "https://api.ip.sb/geoip",
+        "https://ipinfo.io/json",
+        "https://ipwho.is/",
+    ]
+    private static let cacheTTL: TimeInterval = 300
+    private static let failureRetryInterval: TimeInterval = 15
+
+    private let lock = NSLock()
+    private var cachedObservation: XingyunExitObservation?
+    private var cachedEpoch: String?
+    private var isProbing = false
+    private var lastProbeError: String?
+    private var lastFailureAt: Date?
+
+    var onObservationUpdated: (() -> Void)?
+
+    var enforceLock: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            if UserDefaults.standard.object(forKey: Self.enforceKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: Self.enforceKey)
+        }
+        set {
+            lock.lock()
+            UserDefaults.standard.set(newValue, forKey: Self.enforceKey)
+            lock.unlock()
+        }
+    }
+
+    var pinnedNode: PinnedXingyunNode? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let data = UserDefaults.standard.data(forKey: Self.pinnedNodeKey) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(PinnedXingyunNode.self, from: data)
+        }
+        set {
+            lock.lock()
+            if let node = newValue, let data = try? JSONEncoder().encode(node) {
+                UserDefaults.standard.set(data, forKey: Self.pinnedNodeKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.pinnedNodeKey)
+            }
+            lock.unlock()
+        }
+    }
+
+    func invalidateCache() {
+        lock.lock()
+        cachedEpoch = nil
+        cachedObservation = nil
+        lastFailureAt = nil
+        lastProbeError = nil
+        lock.unlock()
+    }
+
+    func resetWhenXingyunInactive() {
+        lock.lock()
+        if cachedEpoch != nil || cachedObservation != nil || lastProbeError != nil {
+            cachedEpoch = nil
+            cachedObservation = nil
+            lastProbeError = nil
+            lastFailureAt = nil
+        }
+        lock.unlock()
+    }
+
+    static func readNbappInfoStamp() -> String {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(nbappInfoRelPath)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return "missing"
+        }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(Int64(mtime * 1000)):\(size)"
+    }
+
+    func evaluateForActiveXingyun(
+        routeEpoch: String,
+        windowNodeName: String?,
+        allowSyncProbe: Bool = false
+    ) -> XingyunNodeCheckStatus {
+        let enforce = enforceLock
+        let pinned = pinnedNode
+        let now = Date()
+
+        lock.lock()
+        let epochChanged = (cachedEpoch != routeEpoch)
+        if epochChanged {
+            cachedObservation = nil
+            lastProbeError = nil
+            lastFailureAt = nil
+        }
+        let staleCache: Bool = {
+            guard let obs = cachedObservation else { return true }
+            return now.timeIntervalSince(obs.observedAt) > Self.cacheTTL
+        }()
+        let canRetryFailure: Bool = {
+            guard let failAt = lastFailureAt else { return true }
+            return now.timeIntervalSince(failAt) >= Self.failureRetryInterval
+        }()
+        let shouldStartProbe = !isProbing && (epochChanged || (staleCache && canRetryFailure))
+        if shouldStartProbe && !allowSyncProbe {
+            isProbing = true
+            cachedEpoch = routeEpoch
+        }
+        let currentObs = cachedObservation
+        let currentProbing = isProbing
+        let currentError = lastProbeError
+        lock.unlock()
+
+        if shouldStartProbe && allowSyncProbe {
+            let (obs, err) = Self.probeExitSynchronously(routeEpoch: routeEpoch, windowNodeName: windowNodeName)
+            lock.lock()
+            cachedEpoch = routeEpoch
+            cachedObservation = obs
+            lastProbeError = err
+            lastFailureAt = (obs == nil) ? Date() : nil
+            isProbing = false
+            lock.unlock()
+            return XingyunNodeEvaluator.evaluate(
+                enforceLock: enforce,
+                pinned: pinned,
+                observed: obs,
+                isProbing: false,
+                probeError: err,
+                windowNodeName: windowNodeName
+            )
+        }
+
+        if shouldStartProbe {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self else { return }
+                let (obs, err) = Self.probeExitSynchronously(routeEpoch: routeEpoch, windowNodeName: windowNodeName)
+                self.lock.lock()
+                if self.cachedEpoch == routeEpoch {
+                    self.cachedObservation = obs
+                    self.lastProbeError = err
+                    self.lastFailureAt = (obs == nil) ? Date() : nil
+                }
+                self.isProbing = false
+                let callback = self.onObservationUpdated
+                self.lock.unlock()
+                callback?()
+            }
+        }
+
+        return XingyunNodeEvaluator.evaluate(
+            enforceLock: enforce,
+            pinned: pinned,
+            observed: currentObs,
+            isProbing: currentProbing,
+            probeError: currentError,
+            windowNodeName: windowNodeName
+        )
+    }
+
+    func probeAndPinCurrentNode(
+        routeEpoch: String,
+        windowNodeName: String?
+    ) -> Result<PinnedXingyunNode, NSError> {
+        let (obs, err) = Self.probeExitSynchronously(routeEpoch: routeEpoch, windowNodeName: windowNodeName)
+        guard let obs = obs else {
+            return .failure(NSError(
+                domain: "XingyunNodeMonitor",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: err ?? "获取星云当前出口 IP 失败"]
+            ))
+        }
+        let label: String = {
+            if let win = obs.windowNodeName, !win.isEmpty {
+                return win
+            }
+            if !obs.city.isEmpty {
+                return "\(obs.countryCode) · \(obs.city)"
+            }
+            return "\(obs.countryCode) · \(obs.org.isEmpty ? obs.ip : obs.org)"
+        }()
+        let pinned = PinnedXingyunNode(
+            label: label,
+            expectedIP: obs.ip,
+            expectedSubnet24: XingyunNodeEvaluator.ipv4Subnet24(of: obs.ip),
+            expectedCountryCode: obs.countryCode,
+            expectedASN: obs.asn,
+            expectedOrg: obs.org,
+            expectedWindowNodeName: obs.windowNodeName,
+            pinnedAt: Date()
+        )
+        pinnedNode = pinned
+        enforceLock = true
+        lock.lock()
+        cachedEpoch = routeEpoch
+        cachedObservation = obs
+        lastProbeError = nil
+        lastFailureAt = nil
+        isProbing = false
+        lock.unlock()
+        return .success(pinned)
+    }
+
+    private static func probeExitSynchronously(
+        routeEpoch: String,
+        windowNodeName: String?
+    ) -> (XingyunExitObservation?, String?) {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3.5
+        config.timeoutIntervalForResource = 4.5
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        var lastError = "GeoIP 出口核验超时"
+        for endpoint in probeEndpoints {
+            guard let url = URL(string: endpoint) else { continue }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3.5)
+            req.setValue("ProxySwitch/1.0", forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+            let sem = DispatchSemaphore(value: 0)
+            var responseData: Data?
+            var requestErr: Error?
+            var statusCode = 0
+
+            let task = session.dataTask(with: req) { data, resp, error in
+                responseData = data
+                requestErr = error
+                statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                sem.signal()
+            }
+            task.resume()
+            if sem.wait(timeout: .now() + 4.0) == .timedOut {
+                task.cancel()
+                lastError = "出口核验超时（\(url.host ?? endpoint)）"
+                continue
+            }
+            if let requestErr {
+                lastError = "出口核验失败：\(requestErr.localizedDescription)"
+                continue
+            }
+            guard statusCode == 200, let data = responseData else {
+                lastError = "出口核验接口返回 HTTP \(statusCode)"
+                continue
+            }
+            if let obs = XingyunNodeEvaluator.parseGeoIPResponse(
+                data: data,
+                routeEpoch: routeEpoch,
+                windowNodeName: windowNodeName
+            ) {
+                return (obs, nil)
+            }
+            lastError = "出口核验接口返回格式无法解析"
+        }
+        return (nil, lastError)
     }
 }
 
@@ -174,9 +700,40 @@ enum SnapshotEvaluator {
             detail = "当前系统代理处于开启状态（\(input.systemProxy.summaryText)），可能导致桌面端或浏览器绕过星云 TUN（\(xingyunTunName)）。"
         } else if activeAppId == "xingyun" {
             if xingyunTunUp && xingyunDnsReady {
-                verdict = .claudeSafe
-                headline = "星云加速器已就绪 · Claude 安全可用"
-                detail = "\(xingyunTunName) (\(xingyunTunIP)) 与系统 DNS (172.18.0.2) 正常接管，系统代理已关闭。"
+                let claudeRunning = !claudeCliPids.isEmpty || !claudeDesktopPids.isEmpty || !activeTokenMonitorRiskPids.isEmpty
+                if input.xingyunNodeCheck.blocksClaudeSafe {
+                    verdict = .attention
+                    let claudeWarn = claudeRunning
+                        ? "检测到 Claude 仍在运行，请立刻退出或切回专属节点！"
+                        : "请切回已锁定的星云节点并确认绿灯后再开启 Claude。"
+                    switch input.xingyunNodeCheck.verdict {
+                    case .unpinned:
+                        headline = "星云已连接，但尚未锁定 Claude 专属节点"
+                        detail = "为防星云切到其他节点误亮绿灯，请先切到「澳洲-住宅 1」后点击「锁定当前节点」。"
+                    case .verifying:
+                        headline = "星云已连接 · 正在核验当前出口节点..."
+                        detail = "\(input.xingyunNodeCheck.reason) 核验命中锁定节点前暂不亮绿灯。"
+                    case .mismatch:
+                        headline = "警告：星云当前节点不匹配已锁定的专属节点！"
+                        detail = "\(input.xingyunNodeCheck.reason)。\(claudeWarn)"
+                    case .probeFailed:
+                        headline = "星云出口核验失败 · 暂不放行绿灯"
+                        detail = "\(input.xingyunNodeCheck.reason)。\(claudeWarn)"
+                    case .matched, .notApplicable:
+                        headline = "星云加速器已就绪 · Claude 安全可用"
+                        detail = "\(xingyunTunName) (\(xingyunTunIP)) 与系统 DNS (172.18.0.2) 正常接管，系统代理已关闭。"
+                    }
+                } else {
+                    verdict = .claudeSafe
+                    headline = "星云加速器已就绪 · Claude 安全可用"
+                    if let obs = input.xingyunNodeCheck.observed, input.xingyunNodeCheck.verdict == .matched {
+                        let nodeTag = obs.windowNodeName ?? input.xingyunNodeCheck.pinnedNode?.label ?? obs.countryCode
+                        let asnPart = obs.asn.map { " · AS\($0)" } ?? ""
+                        detail = "已锁定节点「\(nodeTag)」(\(obs.countryCode) · \(obs.ip)\(asnPart)) · \(xingyunTunName) 与 DNS 正常。"
+                    } else {
+                        detail = "\(xingyunTunName) (\(xingyunTunIP)) 与系统 DNS (172.18.0.2) 正常接管，系统代理已关闭。"
+                    }
+                }
             } else {
                 verdict = .attention
                 headline = "星云已启动，但 TUN 尚未就绪"
@@ -258,6 +815,7 @@ enum SnapshotEvaluator {
             activeAppId: activeAppId,
             dirtySystemProxyWithXingyun: dirtyProxyWithXingyun,
             directLeakCount: directLeakCount,
+            xingyunNodeCheck: input.xingyunNodeCheck,
             verdict: verdict,
             headline: headline,
             detailMessage: detail
@@ -267,6 +825,14 @@ enum SnapshotEvaluator {
 
 enum SystemProbe {
     static func collect(installedApps: [ProxyAppProfile], ignoreIdleAntify: Bool) -> NetworkSnapshot {
+        collect(installedApps: installedApps, ignoreIdleAntify: ignoreIdleAntify, allowSyncNodeProbe: false)
+    }
+
+    static func collect(
+        installedApps: [ProxyAppProfile],
+        ignoreIdleAntify: Bool,
+        allowSyncNodeProbe: Bool
+    ) -> NetworkSnapshot {
         let runningApps = NSWorkspace.shared.runningApplications
         var bundlePids: [String: [Int32]] = [:]
         for app in runningApps {
@@ -302,6 +868,33 @@ enum SystemProbe {
         let protection = readProtectionLayerStatus(probeShadowrocketContainer: shadowrocketRunning)
         let tmClaudePollingEnabled = readTokenMonitorClaudePollingEnabled()
 
+        let xingyunGuiPids = bundlePids["com.locklayertech.astral-win"] ?? []
+        let xingyunCorePids = processRecords
+            .filter { $0.comm.contains("astral-tun") || $0.fullCommand.contains("astral-tun") }
+            .map(\.pid)
+            .sorted()
+        let xingyunTun = utuns.first { $0.name.hasPrefix("utun") && $0.isUp && $0.ipv4 == "172.18.0.1" }
+            ?? utuns.first { $0.name.hasPrefix("utun") && $0.isUp && ($0.ipv4?.hasPrefix("172.18.") == true) }
+        let xingyunReady = (!xingyunGuiPids.isEmpty || !xingyunCorePids.isEmpty)
+            && xingyunTun != nil
+            && dnsServers.contains("172.18.0.2")
+
+        let xingyunNodeCheck: XingyunNodeCheckStatus
+        if xingyunReady, let tun = xingyunTun {
+            let coreKey = xingyunCorePids.map(String.init).joined(separator: ",")
+            let infoStamp = XingyunNodeMonitor.readNbappInfoStamp()
+            let routeEpoch = "\(tun.name)|\(tun.ipv4 ?? "")|\(coreKey)|\(infoStamp)"
+            let windowNodeName = XingyunAutoStartManager.readVisibleXingyunNodeName(guiPids: xingyunGuiPids)
+            xingyunNodeCheck = XingyunNodeMonitor.shared.evaluateForActiveXingyun(
+                routeEpoch: routeEpoch,
+                windowNodeName: windowNodeName,
+                allowSyncProbe: allowSyncNodeProbe
+            )
+        } else {
+            XingyunNodeMonitor.shared.resetWhenXingyunInactive()
+            xingyunNodeCheck = .notApplicable
+        }
+
         let input = EvaluationInput(
             timestamp: Date(),
             installedApps: installedApps,
@@ -315,7 +908,8 @@ enum SystemProbe {
             protection: protection,
             antifyIsIdle: antifyIdle,
             ignoreIdleAntify: ignoreIdleAntify,
-            tokenMonitorClaudePollingEnabled: tmClaudePollingEnabled
+            tokenMonitorClaudePollingEnabled: tmClaudePollingEnabled,
+            xingyunNodeCheck: xingyunNodeCheck
         )
         return SnapshotEvaluator.evaluate(input: input)
     }

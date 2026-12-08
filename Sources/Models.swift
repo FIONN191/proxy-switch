@@ -247,6 +247,71 @@ struct DormantHelperStatus: Codable, Equatable, Identifiable {
     let pids: [Int32]
 }
 
+struct PinnedXingyunNode: Codable, Equatable {
+    let label: String
+    let expectedIP: String
+    let expectedSubnet24: String?
+    let expectedCountryCode: String
+    let expectedASN: Int?
+    let expectedOrg: String
+    let expectedWindowNodeName: String?
+    let pinnedAt: Date
+
+    var shortSummary: String {
+        let asnPart = expectedASN.map { " · AS\($0)" } ?? ""
+        return "\(label) (\(expectedCountryCode) · \(expectedIP)\(asnPart))"
+    }
+}
+
+struct XingyunExitObservation: Codable, Equatable {
+    let ip: String
+    let countryCode: String
+    let country: String
+    let city: String
+    let asn: Int?
+    let org: String
+    let windowNodeName: String?
+    let routeEpoch: String
+    let observedAt: Date
+
+    var shortSummary: String {
+        let asnPart = asn.map { " · AS\($0)" } ?? ""
+        if let node = windowNodeName, !node.isEmpty {
+            return "\(node) (\(countryCode) · \(ip)\(asnPart))"
+        }
+        return "\(countryCode) · \(ip)\(asnPart)"
+    }
+}
+
+enum XingyunNodeVerdict: String, Codable, Equatable {
+    case notApplicable
+    case unpinned
+    case verifying
+    case matched
+    case mismatch
+    case probeFailed
+}
+
+struct XingyunNodeCheckStatus: Codable, Equatable {
+    let verdict: XingyunNodeVerdict
+    let enforceLock: Bool
+    let pinnedNode: PinnedXingyunNode?
+    let observed: XingyunExitObservation?
+    let reason: String
+
+    static let notApplicable = XingyunNodeCheckStatus(
+        verdict: .notApplicable,
+        enforceLock: false,
+        pinnedNode: nil,
+        observed: nil,
+        reason: ""
+    )
+
+    var blocksClaudeSafe: Bool {
+        enforceLock && verdict != .matched && verdict != .notApplicable
+    }
+}
+
 struct NetworkSnapshot: Codable, Equatable {
     let timestamp: Date
     let appStatuses: [RuntimeAppStatus]
@@ -266,6 +331,7 @@ struct NetworkSnapshot: Codable, Equatable {
     let activeAppId: String?
     let dirtySystemProxyWithXingyun: Bool
     let directLeakCount: Int
+    let xingyunNodeCheck: XingyunNodeCheckStatus
     let verdict: SwitchVerdict
     let headline: String
     let detailMessage: String

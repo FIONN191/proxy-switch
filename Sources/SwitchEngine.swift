@@ -199,7 +199,15 @@ final class SwitchEngine: ObservableObject {
     @Published var pendingClaudeLaunchGuard: ClaudeLaunchGuardPrompt?
     @Published var pendingDirtyProxyFix = false
     @Published var dryRunMode = false
+    @Published private(set) var isPinningXingyunNode = false
     @Published var logs: [SwitchLogEntry] = []
+
+    @Published var enforceXingyunNodeLock: Bool {
+        didSet {
+            XingyunNodeMonitor.shared.enforceLock = enforceXingyunNodeLock
+            refreshNow()
+        }
+    }
 
     @Published var pinnedIds: Set<String> {
         didSet {
@@ -258,10 +266,16 @@ final class SwitchEngine: ObservableObject {
             autoSr = true
         }
         self.autoConfigureShadowrocketSplit = autoSr
+        self.enforceXingyunNodeLock = XingyunNodeMonitor.shared.enforceLock
         self.snapshot = snapshotProvider(installedApps, ignoreIdle)
         appendLog(.info, "监控已启动，检测到 \(installedApps.count) 个已安装代理软件。")
 
         if startPolling {
+            XingyunNodeMonitor.shared.onObservationUpdated = { [weak self] in
+                DispatchQueue.main.async {
+                    self?.refreshNow()
+                }
+            }
             let t = Timer(timeInterval: 2.5, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.refreshNow()
@@ -272,7 +286,10 @@ final class SwitchEngine: ObservableObject {
         }
     }
 
-    func refreshNow() {
+    func refreshNow(forceNodeProbe: Bool = false) {
+        if forceNodeProbe {
+            XingyunNodeMonitor.shared.invalidateCache()
+        }
         let apps = installedApps
         let ignoreIdle = ignoreIdleAntify
         let provider = snapshotProvider
@@ -282,6 +299,57 @@ final class SwitchEngine: ObservableObject {
                 self?.snapshot = next
             }
         }
+    }
+
+    func pinCurrentXingyunNode() {
+        guard !isPinningXingyunNode else { return }
+        if dryRunMode {
+            appendLog(.info, "[演练模式] 将探测并锁定当前星云出口节点作为 Claude 专属节点。")
+            return
+        }
+        let snap = snapshotProvider(installedApps, ignoreIdleAntify)
+        snapshot = snap
+        guard snap.activeAppId == "xingyun",
+              let tun = snap.xingyunTunInterface,
+              snap.xingyunDnsReady else {
+            appendLog(.warn, "请先连接星云加速器并切到「澳洲-住宅 1」节点（等待 TUN 与 DNS 就绪）后再点击锁定。")
+            return
+        }
+        isPinningXingyunNode = true
+        let guiPids = snap.appStatuses.first(where: { $0.profile.id == "xingyun" })?.guiPids ?? []
+        let corePids = snap.appStatuses.first(where: { $0.profile.id == "xingyun" })?.corePids ?? []
+        let routeEpoch = "\(tun.name)|\(tun.ipv4 ?? "")|\(corePids.map(String.init).joined(separator: ","))|\(XingyunNodeMonitor.readNbappInfoStamp())"
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let winNode = XingyunAutoStartManager.readVisibleXingyunNodeName(guiPids: guiPids)
+            let result = XingyunNodeMonitor.shared.probeAndPinCurrentNode(
+                routeEpoch: routeEpoch,
+                windowNodeName: winNode
+            )
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isPinningXingyunNode = false
+                switch result {
+                case .success(let pinned):
+                    self.enforceXingyunNodeLock = true
+                    self.appendLog(.ok, "已锁定星云 Claude 专属节点：\(pinned.shortSummary)。切到其他节点将自动黄灯告警并拦截开启 Claude。")
+                    self.refreshNow()
+                case .failure(let error):
+                    self.appendLog(.error, "锁定星云节点失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func clearPinnedXingyunNode() {
+        if dryRunMode {
+            appendLog(.info, "[演练模式] 将清除已锁定的星云节点指纹。")
+            return
+        }
+        XingyunNodeMonitor.shared.pinnedNode = nil
+        XingyunNodeMonitor.shared.invalidateCache()
+        appendLog(.info, "已清除已锁定的星云专属节点，请切到目标节点后重新锁定。")
+        refreshNow()
     }
 
     func togglePin(_ appId: String) {

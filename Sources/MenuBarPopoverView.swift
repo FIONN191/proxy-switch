@@ -61,6 +61,33 @@ struct MenuBarPopoverView: View {
                         return "无活跃代理 TUN"
                     }()
                     miniRow("TUN / DNS", miniTunText)
+                    if engine.snapshot.xingyunNodeCheck.verdict != .notApplicable {
+                        let nc = engine.snapshot.xingyunNodeCheck
+                        let nodeSummary: String = {
+                            switch nc.verdict {
+                            case .matched:
+                                if let obs = nc.observed {
+                                    let asnPart = obs.asn.map { " · AS\($0)" } ?? ""
+                                    return "\(obs.countryCode) · \(obs.ip)\(asnPart)"
+                                }
+                                return nc.pinnedNode?.shortSummary ?? "已命中锁定节点"
+                            case .mismatch:
+                                if let obs = nc.observed {
+                                    return "不匹配！\(obs.countryCode) · \(obs.ip)"
+                                }
+                                return "不匹配！非锁定节点"
+                            case .unpinned:
+                                return "未锁定专属节点"
+                            case .verifying:
+                                return "核验出口节点中..."
+                            case .probeFailed:
+                                return "出口核验失败"
+                            case .notApplicable:
+                                return ""
+                            }
+                        }()
+                        miniRow("星云节点", nodeSummary)
+                    }
                     miniRow("系统代理", engine.snapshot.systemProxy.summaryText)
                     miniRow("Claude 进程", engine.snapshot.claudeProcessSummary)
                 }

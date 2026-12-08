@@ -760,6 +760,125 @@ private func testTokenMonitorClaudePollingParserAndAllowRule() {
     print("PASS: testTokenMonitorClaudePollingParserAndAllowRule")
 }
 
+@MainActor
+private func testXingyunPinnedNodeStrictVerification() {
+    // 1. GeoIP JSON parser across all 3 providers
+    let ipSbJson = """
+    {"ip":"203.0.113.47","country":"Australia","country_code":"AU","city":"Sydney","isp":"Example Residential ISP","asn":64512}
+    """.data(using: .utf8)!
+    let obsSb = XingyunNodeEvaluator.parseGeoIPResponse(data: ipSbJson, routeEpoch: "ep1", windowNodeName: "澳洲-住宅 1")
+    expect(obsSb?.ip == "203.0.113.47" && obsSb?.countryCode == "AU" && obsSb?.asn == 64512 && obsSb?.windowNodeName == "澳洲-住宅 1", "api.ip.sb payload must parse cleanly")
+
+    let ipInfoJson = """
+    {"ip":"198.51.100.12","country":"JP","city":"Tokyo","org":"AS64513 Tokyo Datacenter"}
+    """.data(using: .utf8)!
+    let obsInfo = XingyunNodeEvaluator.parseGeoIPResponse(data: ipInfoJson, routeEpoch: "ep2")
+    expect(obsInfo?.ip == "198.51.100.12" && obsInfo?.countryCode == "JP" && obsInfo?.asn == 64513 && obsInfo?.org == "Tokyo Datacenter", "ipinfo.io payload must parse ASN and org")
+
+    let ipWhoJson = """
+    {"success":true,"ip":"203.0.113.88","country":"Australia","country_code":"AU","city":"Sydney","connection":{"asn":64512,"isp":"Example Residential ISP"}}
+    """.data(using: .utf8)!
+    let obsWho = XingyunNodeEvaluator.parseGeoIPResponse(data: ipWhoJson, routeEpoch: "ep3")
+    expect(obsWho?.ip == "203.0.113.88" && obsWho?.countryCode == "AU" && obsWho?.asn == 64512, "ipwho.is payload must parse nested connection.asn")
+
+    expect(XingyunNodeEvaluator.ipv4Subnet24(of: "203.0.113.47") == "203.0.113.", "IPv4 /24 helper must extract first 3 octets")
+    expect(XingyunNodeEvaluator.ipv4Subnet24(of: "2001:db8::1") == nil, "IPv6 must return nil for IPv4 /24 helper")
+
+    // 2. Nebula VPN AX window node name extraction
+    let jpTexts = ["Nebula VPN", "Node Selection", "🇯🇵", "Japan unlock auto", "App Selection", "Accelerate all apps", "Status: Connected"]
+    expect(XingyunNodeEvaluator.extractWindowNodeName(from: jpTexts) == "Japan unlock auto", "Must extract Japan unlock auto after Node Selection")
+    let auTexts = ["星云加速器", "节点选择", "🇦🇺 澳洲-住宅 1", "应用选择", "状态: 已连接"]
+    expect(XingyunNodeEvaluator.extractWindowNodeName(from: auTexts) == "澳洲-住宅 1", "Must strip leading flag emoji and extract AU residential node name")
+
+    // 3. Strict matching rules
+    let pinned = PinnedXingyunNode(
+        label: "澳洲-住宅 1",
+        expectedIP: "203.0.113.47",
+        expectedSubnet24: "203.0.113.",
+        expectedCountryCode: "AU",
+        expectedASN: 64512,
+        expectedOrg: "Example Residential ISP",
+        expectedWindowNodeName: "澳洲-住宅 1",
+        pinnedAt: Date()
+    )
+
+    let unpinnedRes = XingyunNodeEvaluator.evaluate(enforceLock: true, pinned: nil, observed: obsSb, isProbing: false, probeError: nil)
+    expect(unpinnedRes.verdict == .unpinned && unpinnedRes.blocksClaudeSafe, "Unpinned lock must block green light")
+
+    let exactRes = XingyunNodeEvaluator.evaluate(enforceLock: true, pinned: pinned, observed: obsSb, isProbing: false, probeError: nil)
+    expect(exactRes.verdict == .matched && !exactRes.blocksClaudeSafe, "Exact AU IP + ASN + node name must pass")
+
+    let subnetRes = XingyunNodeEvaluator.evaluate(enforceLock: true, pinned: pinned, observed: obsWho, isProbing: false, probeError: nil)
+    expect(subnetRes.verdict == .matched && !subnetRes.blocksClaudeSafe, "Same /24 + AU + same ASN must pass when window name is hidden")
+
+    let jpMismatch = XingyunNodeEvaluator.evaluate(enforceLock: true, pinned: pinned, observed: obsInfo, isProbing: false, probeError: nil)
+    expect(jpMismatch.verdict == .mismatch && jpMismatch.blocksClaudeSafe, "Japan exit must trigger mismatch and block green light")
+
+    let wrongAsnObs = XingyunExitObservation(
+        ip: "203.0.113.47", countryCode: "AU", country: "Australia", city: "Sydney",
+        asn: 13335, org: "Cloudflare", windowNodeName: nil, routeEpoch: "ep4", observedAt: Date()
+    )
+    let wrongAsnRes = XingyunNodeEvaluator.evaluate(enforceLock: true, pinned: pinned, observed: wrongAsnObs, isProbing: false, probeError: nil)
+    expect(wrongAsnRes.verdict == .mismatch && wrongAsnRes.blocksClaudeSafe, "Different ASN in AU must trigger mismatch")
+
+    let wrongSubnetObs = XingyunExitObservation(
+        ip: "203.0.114.47", countryCode: "AU", country: "Australia", city: "Melbourne",
+        asn: 64512, org: "Example Residential ISP", windowNodeName: nil, routeEpoch: "ep5", observedAt: Date()
+    )
+    let wrongSubnetRes = XingyunNodeEvaluator.evaluate(enforceLock: true, pinned: pinned, observed: wrongSubnetObs, isProbing: false, probeError: nil)
+    expect(wrongSubnetRes.verdict == .mismatch && wrongSubnetRes.blocksClaudeSafe, "Different /24 subnet must trigger mismatch under strict lock")
+
+    let instantWindowMismatch = XingyunNodeEvaluator.evaluate(
+        enforceLock: true, pinned: pinned, observed: obsSb, isProbing: true, probeError: nil, windowNodeName: "Japan unlock auto"
+    )
+    expect(instantWindowMismatch.verdict == .mismatch && instantWindowMismatch.blocksClaudeSafe, "Mismatched visible Nebula window node must short-circuit immediately even while probing")
+
+    let verifyingRes = XingyunNodeEvaluator.evaluate(enforceLock: true, pinned: pinned, observed: nil, isProbing: true, probeError: nil)
+    expect(verifyingRes.verdict == .verifying && verifyingRes.blocksClaudeSafe, "In-flight probe must not show green prematurely")
+
+    let failedRes = XingyunNodeEvaluator.evaluate(enforceLock: true, pinned: pinned, observed: nil, isProbing: false, probeError: "timeout")
+    expect(failedRes.verdict == .probeFailed && failedRes.blocksClaudeSafe, "Failed GeoIP probe must safe-fail and block green light")
+
+    // 4. End-to-end SnapshotEvaluator + SwitchEngine Claude launch guard
+    let apps = makeSampleApps()
+    let makeXingyunSnap = { (check: XingyunNodeCheckStatus) -> NetworkSnapshot in
+        SnapshotEvaluator.evaluate(input: EvaluationInput(
+            timestamp: Date(),
+            installedApps: apps,
+            runningGuiBundleIds: ["com.locklayertech.astral-win": [100]],
+            processRecords: [ProcessRecord(pid: 101, comm: "astral-tun", fullCommand: "/usr/local/bin/astral-tun")],
+            connectedVpnServices: [],
+            utunInterfaces: [UtunInterfaceInfo(name: "utun6", ipv4: "172.18.0.1", isUp: true)],
+            systemProxy: SystemProxyState(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, httpHost: "", httpPort: 0, socksHost: "", socksPort: 0),
+            dnsServers: ["172.18.0.2"],
+            anthropicSockets: [],
+            protection: ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10),
+            antifyIsIdle: false,
+            ignoreIdleAntify: true,
+            xingyunNodeCheck: check
+        ))
+    }
+
+    let jpSnap = makeXingyunSnap(jpMismatch)
+    expect(jpSnap.verdict == .attention, "Xingyun connected on Japan node must NOT show claudeSafe green light")
+
+    let mockExec = MockSystemExecutor()
+    let jpEngine = SwitchEngine(installedApps: apps, executor: mockExec, snapshotProvider: { _, _ in jpSnap }, startPolling: false)
+    jpEngine.requestToggleClaude(.claudeDesktop)
+    expect(jpEngine.pendingClaudeLaunchGuard != nil, "Launching Claude Desktop on wrong Xingyun node must open safety guard")
+    expect(mockExec.actions.isEmpty, "Wrong Xingyun node must block Claude launch")
+
+    let auSnap = makeXingyunSnap(exactRes)
+    expect(auSnap.verdict == .claudeSafe, "Xingyun connected on matched AU residential node must show claudeSafe green light")
+
+    let auEngine = SwitchEngine(installedApps: apps, executor: mockExec, snapshotProvider: { _, _ in auSnap }, startPolling: false)
+    auEngine.requestToggleClaude(.claudeDesktop)
+    expect(auEngine.pendingClaudeLaunchGuard == nil, "Matched pinned AU node must allow Claude Desktop launch without guard")
+    expect(mockExec.actions == [.launch("/Applications/Claude.app")], "Matched pinned AU node must launch Claude Desktop")
+
+    print("PASS: testXingyunPinnedNodeStrictVerification")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -779,6 +898,7 @@ enum ProxySwitchTestRunner {
         testClaudeToggleLaunchGuardAndStop()
         testXingyunOnscreenWindowAndButtonFilter()
         testTokenMonitorClaudePollingParserAndAllowRule()
+        testXingyunPinnedNodeStrictVerification()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }

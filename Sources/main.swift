@@ -94,7 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         popover = NSPopover()
         popover.behavior = .transient
-        popover.contentSize = NSSize(width: 345, height: 505)
+        popover.contentSize = NSSize(width: 345, height: 525)
         popover.contentViewController = NSHostingController(
             rootView: MenuBarPopoverView(
                 engine: engine,
@@ -114,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let rootView = MainWindowView(engine: engine, updater: updater, xingyunAutoStart: xingyunAutoStart)
         let hosting = NSHostingController(rootView: rootView)
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 770),
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 830),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -177,6 +177,35 @@ private func makeSanitizedDemoEngine() -> SwitchEngine {
         ? Array(ProxyCatalog.allApps.prefix(8))
         : ProxyCatalog.installedApps()
 
+    let demoPinned = PinnedXingyunNode(
+        label: "Australia-Residential 1",
+        expectedIP: "203.0.113.42",
+        expectedSubnet24: "203.0.113.",
+        expectedCountryCode: "AU",
+        expectedASN: 64512,
+        expectedOrg: "Example Residential ISP",
+        expectedWindowNodeName: "Australia-Residential 1",
+        pinnedAt: Date()
+    )
+    let demoObs = XingyunExitObservation(
+        ip: "203.0.113.42",
+        countryCode: "AU",
+        country: "Australia",
+        city: "Sydney",
+        asn: 64512,
+        org: "Example Residential ISP",
+        windowNodeName: "Australia-Residential 1",
+        routeEpoch: "demo",
+        observedAt: Date()
+    )
+    let demoNodeCheck = XingyunNodeCheckStatus(
+        verdict: .matched,
+        enforceLock: true,
+        pinnedNode: demoPinned,
+        observed: demoObs,
+        reason: "已命中专属节点（IP 精确匹配）"
+    )
+
     let demoInput = EvaluationInput(
         timestamp: Date(),
         installedApps: demoApps,
@@ -215,7 +244,8 @@ private func makeSanitizedDemoEngine() -> SwitchEngine {
             )
         ),
         antifyIsIdle: true,
-        ignoreIdleAntify: true
+        ignoreIdleAntify: true,
+        xingyunNodeCheck: demoNodeCheck
     )
     let demoSnap = SnapshotEvaluator.evaluate(input: demoInput)
     let engine = SwitchEngine(
@@ -293,7 +323,7 @@ private func renderSwiftUIViewToPNG<V: View>(_ view: V, width: CGFloat, fixedHei
 let args = CommandLine.arguments
 if args.contains("--dump-snapshot") {
     let apps = ProxyCatalog.installedApps()
-    let snap = SystemProbe.collect(installedApps: apps, ignoreIdleAntify: true)
+    let snap = SystemProbe.collect(installedApps: apps, ignoreIdleAntify: true, allowSyncNodeProbe: true)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     encoder.dateEncodingStrategy = .iso8601
@@ -329,7 +359,7 @@ if args.contains("--dump-snapshot") {
         let ok1 = renderSwiftUIViewToPNG(
             MainWindowView(engine: engine, updater: demoUpdater, xingyunAutoStart: demoAutoStart),
             width: 960,
-            fixedHeight: 770,
+            fixedHeight: 830,
             outFile: outDir.appendingPathComponent("desktop-console.png")
         )
         let ok2 = renderSwiftUIViewToPNG(
