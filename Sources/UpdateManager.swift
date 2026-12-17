@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 import Foundation
 
-struct RemoteReleaseInfo: Codable, Equatable, Sendable {
+struct RemoteReleaseInfo: Codable, Equatable, Sendable, Identifiable {
     let version: String
     let buildCommit: String
     let buildTime: String
@@ -10,6 +10,10 @@ struct RemoteReleaseInfo: Codable, Equatable, Sendable {
     let dmgSha256: String
     let releaseUrl: String?
     let notes: String?
+
+    var id: String {
+        "\(version)-\(buildCommit.lowercased())"
+    }
 }
 
 struct LocalBuildInfo: Equatable, Sendable {
@@ -218,7 +222,8 @@ final class UpdateManager: ObservableObject {
     nonisolated static let manifestURL = URL(string: "https://github.com/FIONN191/proxy-switch/releases/latest/download/version.json")!
     nonisolated static let defaultReleasePageURL = URL(string: "https://github.com/FIONN191/proxy-switch/releases/latest")!
     nonisolated static let autoCheckKey = "ProxySwitchAutoCheckUpdates"
-    nonisolated static let checkInterval: TimeInterval = 6 * 60 * 60
+    nonisolated static let checkInterval: TimeInterval = 15 * 60
+    nonisolated static let foregroundCheckCooldown: TimeInterval = 60
 
     @Published var autoCheckEnabled: Bool {
         didSet {
@@ -229,9 +234,11 @@ final class UpdateManager: ObservableObject {
     @Published private(set) var state: UpdateState = .idle
     @Published private(set) var lastCheckedAt: Date?
     @Published var bannerDismissed: Bool = false
+    @Published var presentedUpdateSheet: RemoteReleaseInfo?
 
     let localBuild: LocalBuildInfo
     var onLog: ((SwitchLogEntry.Level, String) -> Void)?
+    var onUpdateAvailable: ((RemoteReleaseInfo) -> Void)?
 
     private let allowsAutoCheckScheduling: Bool
     private let userDefaults: UserDefaults
@@ -239,6 +246,7 @@ final class UpdateManager: ObservableObject {
     private let bundleURL: URL
     private var timer: Timer?
     private var startupTask: Task<Void, Never>?
+    private var lastAutoPromptedReleaseId: String?
 
     init(
         startAutoCheck: Bool = true,
@@ -297,7 +305,7 @@ final class UpdateManager: ObservableObject {
     var statusSummaryText: String {
         switch state {
         case .idle:
-            return "当前版本 \(localVersionLabel) · \(autoCheckEnabled ? "每 6 小时自动检查" : "自动检查已关闭")"
+            return "当前版本 \(localVersionLabel) · \(autoCheckEnabled ? "激活窗口及每 15 分钟自动检查" : "自动检查已关闭")"
         case .checking:
             return "正在连接 GitHub Releases 检查更新…"
         case .upToDate(let date):
@@ -316,6 +324,46 @@ final class UpdateManager: ObservableObject {
 
     func dismissAvailableBanner() {
         bannerDismissed = true
+    }
+
+    func dismissUpdateSheet() {
+        presentedUpdateSheet = nil
+    }
+
+    func presentUpdateSheetIfAvailable() {
+        if let release = availableRelease {
+            presentedUpdateSheet = release
+        }
+    }
+
+    func shouldCheckOnActivate(now: Date = Date()) -> Bool {
+        guard allowsAutoCheckScheduling, autoCheckEnabled, !isBusy else { return false }
+        guard let last = lastCheckedAt else { return true }
+        return now.timeIntervalSince(last) >= Self.foregroundCheckCooldown
+    }
+
+    func checkIfStaleOnActivate(now: Date = Date()) {
+        guard shouldCheckOnActivate(now: now) else { return }
+        checkForUpdates(manual: false)
+    }
+
+    func handleFetchedRelease(_ release: RemoteReleaseInfo, manual: Bool, now: Date = Date()) {
+        lastCheckedAt = now
+        if UpdateEvaluator.isUpdateAvailable(local: localBuild, remote: release) {
+            bannerDismissed = false
+            state = .available(release)
+            onLog?(.info, "发现新版本 v\(release.version) (\(release.buildCommit))，来自 GitHub Releases")
+            if manual || lastAutoPromptedReleaseId != release.id {
+                lastAutoPromptedReleaseId = release.id
+                presentedUpdateSheet = release
+                onUpdateAvailable?(release)
+            }
+        } else {
+            state = .upToDate(checkedAt: now)
+            if manual {
+                onLog?(.info, "检查完成：当前已是最新版 \(localVersionLabel)")
+            }
+        }
     }
 
     func openReleasePage() {
@@ -340,19 +388,7 @@ final class UpdateManager: ObservableObject {
             guard let self else { return }
             do {
                 let release = try await fetchRemoteManifest()
-                let now = Date()
-                lastCheckedAt = now
-
-                if UpdateEvaluator.isUpdateAvailable(local: localBuild, remote: release) {
-                    bannerDismissed = false
-                    state = .available(release)
-                    onLog?(.info, "发现新版本 v\(release.version) (\(release.buildCommit))，来自 GitHub Releases")
-                } else {
-                    state = .upToDate(checkedAt: now)
-                    if manual {
-                        onLog?(.info, "检查完成：当前已是最新版 \(localVersionLabel)")
-                    }
-                }
+                handleFetchedRelease(release, manual: manual)
             } catch {
                 let msg = "检查更新失败：\(error.localizedDescription)"
                 if manual {

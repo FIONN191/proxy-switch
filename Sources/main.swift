@@ -22,6 +22,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updater.onLog = { [weak engine] level, msg in
             engine?.appendLog(level, msg)
         }
+        updater.onUpdateAvailable = { [weak self] _ in
+            guard let self else { return }
+            self.showMainWindow()
+        }
         xingyunAutoStart = XingyunAutoStartManager(startObserving: true)
         xingyunAutoStart.onLog = { [weak engine] level, msg in
             engine?.appendLog(level, msg)
@@ -72,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         xingyunAutoStart?.refreshStatus()
+        updater?.checkIfStaleOnActivate()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -374,12 +379,35 @@ if args.contains("--dump-snapshot") {
             fixedHeight: nil,
             outFile: outDir.appendingPathComponent("claude-safety-gate.png")
         )
+        let demoRelease = RemoteReleaseInfo(
+            version: "1.0.0",
+            buildCommit: "0164760",
+            buildTime: "2026-12-17T16:45:28Z",
+            dmgUrl: "https://github.com/FIONN191/proxy-switch/releases/latest/download/ProxySwitch-arm64.dmg",
+            dmgSha256: "b0c41c04854c643fbfe7d760b069da41ac44dbab5bdd14f7a32d4b57f18e0be1",
+            releaseUrl: "https://github.com/FIONN191/proxy-switch/releases/latest",
+            notes: "feat: auto-popup update card & monochrome black-and-white icon"
+        )
+        let ok4 = renderSwiftUIViewToPNG(
+            UpdateAvailableSheet(
+                release: demoRelease,
+                localVersionLabel: "v1.0.0 (b729b18)",
+                state: .available(demoRelease),
+                dryRunMode: false,
+                onInstall: {},
+                onOpenReleases: {},
+                onDismiss: {}
+            ),
+            width: 470,
+            fixedHeight: nil,
+            outFile: outDir.appendingPathComponent("update-available-card.png")
+        )
 
-        if ok1 && ok2 && ok3 {
-            print("Rendered 3 screenshots to \(outDirPath)")
+        if ok1 && ok2 && ok3 && ok4 {
+            print("Rendered 4 screenshots to \(outDirPath)")
             exit(0)
         } else {
-            fputs("Screenshot rendering failed: \(ok1) \(ok2) \(ok3)\n", stderr)
+            fputs("Screenshot rendering failed: \(ok1) \(ok2) \(ok3) \(ok4)\n", stderr)
             exit(1)
         }
     }

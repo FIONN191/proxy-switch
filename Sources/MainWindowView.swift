@@ -52,6 +52,20 @@ struct MainWindowView: View {
                 onCancel: { engine.cancelClaudeLaunchGuard() }
             )
         }
+        .background(
+            Color.clear
+                .sheet(item: $updater.presentedUpdateSheet) { release in
+                    UpdateAvailableSheet(
+                        release: release,
+                        localVersionLabel: updater.localVersionLabel,
+                        state: updater.state,
+                        dryRunMode: engine.dryRunMode,
+                        onInstall: { updater.downloadAndInstall(dryRun: engine.dryRunMode) },
+                        onOpenReleases: { updater.openReleasePage() },
+                        onDismiss: { updater.dismissUpdateSheet() }
+                    )
+                }
+        )
     }
 
     // MARK: - Hero Header (lite.ego.app deep navy to sky blue)
@@ -873,7 +887,7 @@ struct MainWindowView: View {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle(isOn: $updater.autoCheckEnabled) {
-                            Text("启动及每 6 小时自动检查 GitHub Releases 更新")
+                            Text("启动、激活窗口及每 15 分钟自动检查更新并弹出更新卡片")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(EgoTheme.text1)
                         }
@@ -889,8 +903,8 @@ struct MainWindowView: View {
 
                     HStack(spacing: 8) {
                         if updater.availableRelease != nil {
-                            Button("一键更新并重启") {
-                                updater.downloadAndInstall(dryRun: engine.dryRunMode)
+                            Button("查看更新卡片") {
+                                updater.presentUpdateSheetIfAvailable()
                             }
                             .buttonStyle(EgoPrimaryPillButtonStyle(compact: true))
                             .disabled(updater.isBusy)
@@ -1369,6 +1383,131 @@ struct ClaudeLaunchGuardSheet: View {
                     onConfirmLaunch()
                 }
                 .buttonStyle(EgoOutlinePillButtonStyle(danger: true))
+            }
+        }
+        .padding(20)
+        .frame(width: 470)
+        .background(EgoTheme.surface1)
+    }
+}
+
+struct UpdateAvailableSheet: View {
+    let release: RemoteReleaseInfo
+    let localVersionLabel: String
+    let state: UpdateState
+    let dryRunMode: Bool
+    let onInstall: () -> Void
+    let onOpenReleases: () -> Void
+    let onDismiss: () -> Void
+
+    private var isInstallingOrDownloading: Bool {
+        switch state {
+        case .downloading, .installing:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 42, height: 42)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("发现 ProxySwitch 新版本")
+                            .font(.system(size: 17, weight: .semibold))
+                            .fontWidth(.expanded)
+                            .foregroundColor(EgoTheme.blue8)
+                        EgoStatusChip(text: "v\(release.version) (\(release.buildCommit))", color: EgoTheme.blue5)
+                    }
+                    Text("当前版本 \(localVersionLabel) -> 最新版本 v\(release.version) (\(release.buildCommit))")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(EgoTheme.text2)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("本次更新内容")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(EgoTheme.text2)
+                Text((release.notes?.isEmpty == false) ? release.notes! : "包含最新功能改进与安全规则优化。")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(EgoTheme.text0)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Divider().background(EgoTheme.hairline)
+
+                HStack {
+                    Text("构建时间：\(release.buildTime)")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(EgoTheme.text3)
+                    Spacer()
+                    Text("SHA-256：\(String(release.dmgSha256.prefix(12)))...")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(EgoTheme.text3)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(EgoTheme.surface2)
+            .clipShape(EgoTheme.cardShape(10))
+            .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.hairline, lineWidth: 1))
+
+            if case .downloading(let progress, let label) = state {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("正在下载 \(label)… \(Int((min(max(progress, 0), 1) * 100).rounded()))%")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(EgoTheme.blue8)
+                        Spacer()
+                    }
+                    ProgressView(value: progress)
+                        .tint(EgoTheme.blue5)
+                }
+            } else if case .installing(let label) = state {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在校验 SHA-256 与签名并原地替换 \(label)，完成后将自动重启…")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(EgoTheme.blue8)
+                }
+            } else if case .error(let msg) = state {
+                Text("更新失败：\(msg)")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(EgoTheme.red)
+            } else {
+                Text(dryRunMode
+                     ? "当前处于演练模式：点击更新只会打印模拟日志，不会覆盖本地应用。"
+                     : "点击「立即更新并重启」将自动下载 DMG、校验 SHA-256 与代码签名并原地替换重启。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(EgoTheme.text2)
+            }
+
+            HStack(spacing: 8) {
+                Button("稍后提醒") {
+                    onDismiss()
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle())
+                .disabled(isInstallingOrDownloading)
+
+                Button("查看 Releases") {
+                    onOpenReleases()
+                }
+                .buttonStyle(EgoOutlinePillButtonStyle())
+
+                Spacer()
+
+                Button(isInstallingOrDownloading ? "更新中…" : "立即更新并重启") {
+                    onInstall()
+                }
+                .buttonStyle(EgoPrimaryPillButtonStyle())
+                .disabled(isInstallingOrDownloading)
             }
         }
         .padding(20)

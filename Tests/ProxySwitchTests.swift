@@ -879,6 +879,89 @@ private func testXingyunPinnedNodeStrictVerification() {
     print("PASS: testXingyunPinnedNodeStrictVerification")
 }
 
+@MainActor
+private func testAutoPopupUpdateCardAndThrottle() {
+    let suiteName = "ProxySwitchTests.UpdatePopup.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defaults.removePersistentDomain(forName: suiteName)
+
+    let local = LocalBuildInfo(version: "1.0.0", buildCommit: "b729b18", buildTime: "2026-12-08T15:35:30Z")
+    let updater = UpdateManager(
+        startAutoCheck: false,
+        localBuild: local,
+        userDefaults: defaults
+    )
+    var callbackCount = 0
+    updater.onUpdateAvailable = { _ in callbackCount += 1 }
+
+    let rel1 = RemoteReleaseInfo(
+        version: "1.0.0",
+        buildCommit: "0164760",
+        buildTime: "2026-12-17T16:45:28Z",
+        dmgUrl: "https://github.com/FIONN191/proxy-switch/releases/latest/download/ProxySwitch-arm64.dmg",
+        dmgSha256: String(repeating: "a", count: 64),
+        releaseUrl: "https://github.com/FIONN191/proxy-switch/releases/latest",
+        notes: "style: switch app icon to monochrome black and white"
+    )
+
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    updater.handleFetchedRelease(rel1, manual: false, now: t0)
+    expect(updater.presentedUpdateSheet == rel1, "Automatic discovery of a new release must auto-present update card")
+    expect(callbackCount == 1, "onUpdateAvailable callback must fire when auto-presenting update card")
+
+    // Dismissing the card should NOT immediately re-pop for the same release on background checks
+    updater.dismissUpdateSheet()
+    expect(updater.presentedUpdateSheet == nil, "dismissUpdateSheet must close the update card")
+    updater.handleFetchedRelease(rel1, manual: false, now: t0.addingTimeInterval(120))
+    expect(updater.presentedUpdateSheet == nil, "Same release must NOT spam-repop after user dismissed it")
+    expect(callbackCount == 1, "Callback must not re-fire for already-prompted release on background check")
+
+    // Manual check MUST re-present the card for the same available release
+    updater.handleFetchedRelease(rel1, manual: true, now: t0.addingTimeInterval(130))
+    expect(updater.presentedUpdateSheet == rel1, "Manual check must re-present update card when update is available")
+    expect(callbackCount == 2, "Manual check should invoke callback")
+
+    // A newer release must auto-pop again even on background check
+    updater.dismissUpdateSheet()
+    let rel2 = RemoteReleaseInfo(
+        version: "1.0.0",
+        buildCommit: "9999999",
+        buildTime: "2026-12-18T00:00:00Z",
+        dmgUrl: rel1.dmgUrl,
+        dmgSha256: rel1.dmgSha256,
+        releaseUrl: rel1.releaseUrl,
+        notes: "feat: auto popup update card"
+    )
+    updater.handleFetchedRelease(rel2, manual: false, now: t0.addingTimeInterval(200))
+    expect(updater.presentedUpdateSheet == rel2, "Newer release commit must auto-pop update card again")
+
+    // Foreground activation throttle check (60s cooldown)
+    let scheduledUpdater = UpdateManager(
+        startAutoCheck: true,
+        localBuild: local,
+        userDefaults: defaults
+    )
+    expect(scheduledUpdater.shouldCheckOnActivate(now: t0), "First activation with no prior check should trigger check")
+    scheduledUpdater.handleFetchedRelease(
+        RemoteReleaseInfo(
+            version: "1.0.0",
+            buildCommit: "b729b18",
+            buildTime: "2026-12-08T15:35:30Z",
+            dmgUrl: rel1.dmgUrl,
+            dmgSha256: rel1.dmgSha256,
+            releaseUrl: rel1.releaseUrl,
+            notes: nil
+        ),
+        manual: false,
+        now: t0
+    )
+    expect(!scheduledUpdater.shouldCheckOnActivate(now: t0.addingTimeInterval(30)), "Activation within 60s cooldown must not re-check")
+    expect(scheduledUpdater.shouldCheckOnActivate(now: t0.addingTimeInterval(65)), "Activation after 60s cooldown must trigger check")
+
+    defaults.removePersistentDomain(forName: suiteName)
+    print("PASS: testAutoPopupUpdateCardAndThrottle")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -899,6 +982,7 @@ enum ProxySwitchTestRunner {
         testXingyunOnscreenWindowAndButtonFilter()
         testTokenMonitorClaudePollingParserAndAllowRule()
         testXingyunPinnedNodeStrictVerification()
+        testAutoPopupUpdateCardAndThrottle()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }
