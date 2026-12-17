@@ -35,11 +35,11 @@ let cornerRadius: CGFloat = 210
 let bgPath = NSBezierPath(roundedRect: box, xRadius: cornerRadius, yRadius: cornerRadius)
 bgPath.addClip()
 
-// Deep navy -> electric blue gradient (lite.ego.app)
+// Pure monochrome obsidian -> charcoal gradient
 let colors = [
-    NSColor(srgbRed: 0.082, green: 0.133, blue: 0.337, alpha: 1.0).cgColor, // #152256
-    NSColor(srgbRed: 0.110, green: 0.196, blue: 0.455, alpha: 1.0).cgColor, // #1C3274
-    NSColor(srgbRed: 0.031, green: 0.502, blue: 0.969, alpha: 1.0).cgColor, // #0880F7
+    NSColor(srgbRed: 0.045, green: 0.045, blue: 0.045, alpha: 1.0).cgColor, // #0B0B0B
+    NSColor(srgbRed: 0.105, green: 0.105, blue: 0.105, alpha: 1.0).cgColor, // #1B1B1B
+    NSColor(srgbRed: 0.185, green: 0.185, blue: 0.185, alpha: 1.0).cgColor, // #2F2F2F
 ] as CFArray
 let locs: [CGFloat] = [0.0, 0.52, 1.0]
 let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: locs)!
@@ -53,35 +53,44 @@ cg.drawLinearGradient(
 // Subtle crisp white inner ring
 cg.saveGState()
 let ringPath = NSBezierPath(roundedRect: box.insetBy(dx: 4, dy: 4), xRadius: cornerRadius - 4, yRadius: cornerRadius - 4)
-NSColor.white.withAlphaComponent(0.24).setStroke()
+NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.22).setStroke()
 ringPath.lineWidth = 8
 ringPath.stroke()
 cg.restoreGState()
 
-// Central switch pills (two crisp capsule tracks representing safe exclusive switch)
-func drawCapsuleTrack(y: CGFloat, knobOnRight: Bool, accent: NSColor) {
+// Central switch pills (high-contrast monochrome black & white exclusive switch)
+func drawCapsuleTrack(y: CGFloat, knobOnRight: Bool) {
     let w: CGFloat = 480
     let h: CGFloat = 156
     let x = (CGFloat(size) - w) / 2.0
     let rect = CGRect(x: x, y: y, width: w, height: h)
     let track = NSBezierPath(roundedRect: rect, xRadius: h / 2, yRadius: h / 2)
-    NSColor.white.withAlphaComponent(knobOnRight ? 0.22 : 0.12).setFill()
-    track.fill()
-    NSColor.white.withAlphaComponent(0.35).setStroke()
-    track.lineWidth = 4
-    track.stroke()
+
+    if knobOnRight {
+        NSColor(srgbRed: 0.965, green: 0.965, blue: 0.965, alpha: 1.0).setFill()
+        track.fill()
+    } else {
+        NSColor(srgbRed: 0.14, green: 0.14, blue: 0.14, alpha: 1.0).setFill()
+        track.fill()
+        NSColor(srgbRed: 0.88, green: 0.88, blue: 0.88, alpha: 0.85).setStroke()
+        track.lineWidth = 8
+        track.stroke()
+    }
 
     let knobSize: CGFloat = 112
     let margin = (h - knobSize) / 2
     let kx = knobOnRight ? (rect.maxX - knobSize - margin) : (rect.minX + margin)
     let ky = rect.minY + margin
     let knob = NSBezierPath(ovalIn: CGRect(x: kx, y: ky, width: knobSize, height: knobSize))
-    accent.setFill()
+    let knobColor = knobOnRight
+        ? NSColor(srgbRed: 0.075, green: 0.075, blue: 0.075, alpha: 1.0)
+        : NSColor(srgbRed: 0.965, green: 0.965, blue: 0.965, alpha: 1.0)
+    knobColor.setFill()
     knob.fill()
 }
 
-drawCapsuleTrack(y: 545, knobOnRight: true, accent: NSColor(srgbRed: 0.969, green: 0.980, blue: 1.0, alpha: 1.0))
-drawCapsuleTrack(y: 325, knobOnRight: false, accent: NSColor(srgbRed: 0.200, green: 0.706, blue: 0.404, alpha: 1.0))
+drawCapsuleTrack(y: 545, knobOnRight: true)
+drawCapsuleTrack(y: 325, knobOnRight: false)
 
 NSGraphicsContext.restoreGraphicsState()
 
