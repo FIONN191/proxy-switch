@@ -304,27 +304,46 @@ final class SwitchEngine: ObservableObject {
     func pinCurrentXingyunNode() {
         guard !isPinningXingyunNode else { return }
         if dryRunMode {
-            appendLog(.info, "[演练模式] 将探测并锁定当前星云出口节点作为 Claude 专属节点。")
+            appendLog(.info, "[演练模式] 将探测并锁定当前 Claude 专属出口节点指纹。")
             return
         }
         let snap = snapshotProvider(installedApps, ignoreIdleAntify)
         snapshot = snap
-        guard snap.activeAppId == "xingyun",
-              let tun = snap.xingyunTunInterface,
-              snap.xingyunDnsReady else {
-            appendLog(.warn, "请先连接星云加速器并切到「澳洲-住宅 1」节点（等待 TUN 与 DNS 就绪）后再点击锁定。")
+        let isXingyunReady = snap.activeAppId == "xingyun" && snap.xingyunTunInterface != nil && snap.xingyunDnsReady
+        let isClashVergePinnedReady = snap.activeAppId == "clash-verge" && snap.protection.clashVergeRuntime.isSplitPinnedStrict
+
+        guard isXingyunReady || isClashVergePinnedReady else {
+            appendLog(.warn, "请先连接星云加速器（澳洲-住宅 1）或启用 Clash Verge「澳洲-住宅1」分流规则模式后再点击锁定。")
             return
         }
         isPinningXingyunNode = true
-        let guiPids = snap.appStatuses.first(where: { $0.profile.id == "xingyun" })?.guiPids ?? []
-        let corePids = snap.appStatuses.first(where: { $0.profile.id == "xingyun" })?.corePids ?? []
-        let routeEpoch = "\(tun.name)|\(tun.ipv4 ?? "")|\(corePids.map(String.init).joined(separator: ","))|\(XingyunNodeMonitor.readNbappInfoStamp())"
+        let routeEpoch: String
+        let guiPids: [Int32]
+        let proxyPort: Int?
+        let preferIpInfoOnly: Bool
+
+        if isClashVergePinnedReady {
+            let cv = snap.protection.clashVergeRuntime
+            routeEpoch = "cv|\(cv.mode)|\(cv.tunEnabled)|\(cv.claudeGroupCurrent)|\(cv.liveClaudePinnedRuleCount)"
+            guiPids = []
+            proxyPort = cv.mixedPort > 0 ? cv.mixedPort : 7897
+            preferIpInfoOnly = true
+        } else {
+            let tun = snap.xingyunTunInterface!
+            guiPids = snap.appStatuses.first(where: { $0.profile.id == "xingyun" })?.guiPids ?? []
+            let corePids = snap.appStatuses.first(where: { $0.profile.id == "xingyun" })?.corePids ?? []
+            routeEpoch = "\(tun.name)|\(tun.ipv4 ?? "")|\(corePids.map(String.init).joined(separator: ","))|\(XingyunNodeMonitor.readNbappInfoStamp())"
+            proxyPort = nil
+            preferIpInfoOnly = false
+        }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let winNode = XingyunAutoStartManager.readVisibleXingyunNodeName(guiPids: guiPids)
+            let winNode = guiPids.isEmpty ? nil : XingyunAutoStartManager.readVisibleXingyunNodeName(guiPids: guiPids)
             let result = XingyunNodeMonitor.shared.probeAndPinCurrentNode(
                 routeEpoch: routeEpoch,
-                windowNodeName: winNode
+                windowNodeName: winNode,
+                proxyPort: proxyPort,
+                preferIpInfoOnly: preferIpInfoOnly
             )
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -332,10 +351,10 @@ final class SwitchEngine: ObservableObject {
                 switch result {
                 case .success(let pinned):
                     self.enforceXingyunNodeLock = true
-                    self.appendLog(.ok, "已锁定星云 Claude 专属节点：\(pinned.shortSummary)。切到其他节点将自动黄灯告警并拦截开启 Claude。")
+                    self.appendLog(.ok, "已锁定 Claude 专属节点指纹：\(pinned.shortSummary)。出口漂移将自动告警并拦截开启 Claude。")
                     self.refreshNow()
                 case .failure(let error):
-                    self.appendLog(.error, "锁定星云节点失败：\(error.localizedDescription)")
+                    self.appendLog(.error, "锁定专属节点失败：\(error.localizedDescription)")
                 }
             }
         }

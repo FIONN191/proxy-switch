@@ -398,7 +398,9 @@ final class XingyunNodeMonitor: @unchecked Sendable {
     func evaluateForActiveXingyun(
         routeEpoch: String,
         windowNodeName: String?,
-        allowSyncProbe: Bool = false
+        allowSyncProbe: Bool = false,
+        proxyPort: Int? = nil,
+        preferIpInfoOnly: Bool = false
     ) -> XingyunNodeCheckStatus {
         let enforce = enforceLock
         let pinned = pinnedNode
@@ -430,7 +432,12 @@ final class XingyunNodeMonitor: @unchecked Sendable {
         lock.unlock()
 
         if shouldStartProbe && allowSyncProbe {
-            let (obs, err) = Self.probeExitSynchronously(routeEpoch: routeEpoch, windowNodeName: windowNodeName)
+            let (obs, err) = Self.probeExitSynchronously(
+                routeEpoch: routeEpoch,
+                windowNodeName: windowNodeName,
+                proxyPort: proxyPort,
+                preferIpInfoOnly: preferIpInfoOnly
+            )
             lock.lock()
             cachedEpoch = routeEpoch
             cachedObservation = obs
@@ -451,7 +458,12 @@ final class XingyunNodeMonitor: @unchecked Sendable {
         if shouldStartProbe {
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 guard let self else { return }
-                let (obs, err) = Self.probeExitSynchronously(routeEpoch: routeEpoch, windowNodeName: windowNodeName)
+                let (obs, err) = Self.probeExitSynchronously(
+                    routeEpoch: routeEpoch,
+                    windowNodeName: windowNodeName,
+                    proxyPort: proxyPort,
+                    preferIpInfoOnly: preferIpInfoOnly
+                )
                 self.lock.lock()
                 if self.cachedEpoch == routeEpoch {
                     self.cachedObservation = obs
@@ -477,14 +489,21 @@ final class XingyunNodeMonitor: @unchecked Sendable {
 
     func probeAndPinCurrentNode(
         routeEpoch: String,
-        windowNodeName: String?
+        windowNodeName: String?,
+        proxyPort: Int? = nil,
+        preferIpInfoOnly: Bool = false
     ) -> Result<PinnedXingyunNode, NSError> {
-        let (obs, err) = Self.probeExitSynchronously(routeEpoch: routeEpoch, windowNodeName: windowNodeName)
+        let (obs, err) = Self.probeExitSynchronously(
+            routeEpoch: routeEpoch,
+            windowNodeName: windowNodeName,
+            proxyPort: proxyPort,
+            preferIpInfoOnly: preferIpInfoOnly
+        )
         guard let obs = obs else {
             return .failure(NSError(
                 domain: "XingyunNodeMonitor",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: err ?? "获取星云当前出口 IP 失败"]
+                userInfo: [NSLocalizedDescriptionKey: err ?? "获取当前 Claude 出口 IP 失败"]
             ))
         }
         let label: String = {
@@ -520,17 +539,30 @@ final class XingyunNodeMonitor: @unchecked Sendable {
 
     private static func probeExitSynchronously(
         routeEpoch: String,
-        windowNodeName: String?
+        windowNodeName: String?,
+        proxyPort: Int? = nil,
+        preferIpInfoOnly: Bool = false
     ) -> (XingyunExitObservation?, String?) {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 3.5
         config.timeoutIntervalForResource = 4.5
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        if let port = proxyPort, port > 0 {
+            config.connectionProxyDictionary = [
+                "HTTPEnable": 1,
+                "HTTPProxy": "127.0.0.1",
+                "HTTPPort": port,
+                "HTTPSEnable": 1,
+                "HTTPSProxy": "127.0.0.1",
+                "HTTPSPort": port,
+            ]
+        }
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
+        let targets = preferIpInfoOnly ? ["https://ipinfo.io/json"] : probeEndpoints
         var lastError = "GeoIP 出口核验超时"
-        for endpoint in probeEndpoints {
+        for endpoint in targets {
             guard let url = URL(string: endpoint) else { continue }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3.5)
             req.setValue("ProxySwitch/1.0", forHTTPHeaderField: "User-Agent")
@@ -742,10 +774,67 @@ enum SnapshotEvaluator {
         } else if let activeId = activeAppId,
                   let activeProfile = appStatuses.first(where: { $0.profile.id == activeId })?.profile {
             let claudeRunning = !claudeCliPids.isEmpty || !claudeDesktopPids.isEmpty || !activeTokenMonitorRiskPids.isEmpty
-            if activeProfile.role == .generalBlocked {
-                let rejectCount = activeProfile.id == "clash-verge"
-                    ? input.protection.clashVergeRejectCount
-                    : input.protection.flClashRejectCount
+            if activeProfile.id == "clash-verge" {
+                let cv = input.protection.clashVergeRuntime
+                let rejectCount = input.protection.clashVergeRejectCount
+                if cv.isGlobalMode {
+                    verdict = .attention
+                    headline = "警告：Clash Verge 处于全局模式（分流与防封规则已失效）"
+                    detail = "全局模式会跳过全部 rules（导致钉钉等国内流量绕远，且 Claude 分流/REJECT 规则均不生效），请立即切回「规则 (rule)」模式。"
+                } else if cv.isSplitPinnedStrict {
+                    if input.xingyunNodeCheck.blocksClaudeSafe {
+                        verdict = .attention
+                        let claudeWarn = claudeRunning
+                            ? "检测到 Claude 仍在运行，请立刻退出或复核出口！"
+                            : "核验命中锁定节点前暂不亮绿灯。"
+                        switch input.xingyunNodeCheck.verdict {
+                        case .unpinned:
+                            headline = "Clash Verge 分流已就绪，但尚未锁定专属节点指纹"
+                            detail = "已检测到 \(cv.liveClaudePinnedRuleCount) 条 Claude 分流锁向「\(cv.claudeGroupCurrent)」，请点击「锁定当前节点」完成校验。"
+                        case .verifying:
+                            headline = "Clash Verge 分流运行中 · 正在核验 Claude 出口..."
+                            detail = "\(input.xingyunNodeCheck.reason) \(claudeWarn)"
+                        case .mismatch:
+                            headline = "警告：Clash Verge 的 Claude 出口与锁定节点不匹配！"
+                            detail = "\(input.xingyunNodeCheck.reason)。\(claudeWarn)"
+                        case .probeFailed:
+                            headline = "Clash Verge Claude 出口核验失败 · 暂不放行绿灯"
+                            detail = "\(input.xingyunNodeCheck.reason)。\(claudeWarn)"
+                        case .matched, .notApplicable:
+                            headline = "Clash Verge 分流已就绪 · Claude 锁定「澳洲-住宅1」"
+                            detail = "rule 模式 · \(cv.liveClaudePinnedRuleCount) 条 Claude 分流。"
+                        }
+                    } else {
+                        verdict = .claudeSafe
+                        let tunNote = cv.tunEnabled ? "TUN 已开" : "TUN 未开（仅系统代理接管，CLI 请走 127.0.0.1:\(cv.mixedPort)）"
+                        headline = "Clash Verge 分流已就绪 · Claude 锁定「澳洲-住宅1」"
+                        if let obs = input.xingyunNodeCheck.observed, input.xingyunNodeCheck.verdict == .matched {
+                            let asnPart = obs.asn.map { " · AS\($0)" } ?? ""
+                            detail = "rule 模式 · \(cv.liveClaudePinnedRuleCount) 条分流 + \(cv.claudeIPv6RejectCount) 条 IPv6 拦截 · 出口 \(obs.countryCode) \(obs.ip)\(asnPart) · \(tunNote)。"
+                        } else {
+                            detail = "rule 模式 · \(cv.liveClaudePinnedRuleCount) 条分流 + \(cv.claudeIPv6RejectCount) 条 IPv6 拦截 · \(tunNote)。"
+                        }
+                    }
+                } else if cv.isReachable && cv.isBlockedStrict && !claudeRunning {
+                    verdict = .generalProtected
+                    headline = "Clash Verge 运行中 · 已屏蔽 Claude (\(cv.liveRejectRuleCount) 条 REJECT)"
+                    detail = "rule 模式下所有 Anthropic/Claude 流量将被本地 REJECT 拦截，可放心使用其他节点。\(tmSafeSuffix)"
+                } else if !cv.isReachable && rejectCount >= 10 && !claudeRunning {
+                    verdict = .generalProtected
+                    headline = "Clash Verge 运行中 · 已屏蔽 Claude (\(rejectCount) 条 REJECT)"
+                    detail = "所有 Anthropic/Claude 流量将在本地被 REJECT 拦截，可放心使用其他节点。\(tmSafeSuffix)"
+                } else if claudeRunning {
+                    verdict = .attention
+                    headline = "Clash Verge 运行中，但检测到 Claude 相关进程仍在运行"
+                    detail = "当前既未启用完整 REJECT 拦截也未锁定单节点「澳洲-住宅1」分流，请立即核查或退出 Claude\(tmSlashNote)！"
+                } else {
+                    let countLabel = cv.isReachable ? "REJECT \(cv.liveRejectRuleCount) / 分流 \(cv.liveClaudePinnedRuleCount)" : "\(rejectCount) 条"
+                    verdict = .generalUnprotected
+                    headline = "Clash Verge 运行中 · 未检测到完整拦截或澳洲住宅1分流（\(countLabel)）"
+                    detail = "请核对 Script.js 是否为 rule 模式且完整覆盖 Claude 域名与 IPv6 拦截。"
+                }
+            } else if activeProfile.role == .generalBlocked {
+                let rejectCount = input.protection.flClashRejectCount
                 if rejectCount >= 10 && !claudeRunning {
                     verdict = .generalProtected
                     headline = "\(activeProfile.name) 运行中 · 已屏蔽 Claude (\(rejectCount) 条 REJECT)"
@@ -863,9 +952,16 @@ enum SystemProbe {
         let antifyCoreRunning = processRecords.contains { $0.comm.lowercased().contains("antifycore") }
         let antifyIdle = antifyGuiRunning && !antifyCoreRunning && !systemProxy.anyEnabled
 
+        let clashVergeRunning = !(bundlePids["io.github.clash-verge-rev.clash-verge-rev"] ?? []).isEmpty
+            || processRecords.contains { $0.comm.contains("verge-mihomo") || $0.fullCommand.contains("verge-mihomo") }
+        let clashVergeRuntime: ClashVergeRuntimeStatus = clashVergeRunning ? readClashVergeRuntimeStatus() : .empty
+
         let shadowrocketRunning = !(bundlePids["com.liguangming.Shadowrocket"] ?? []).isEmpty
             || connectedVpn.contains("Shadowrocket")
-        let protection = readProtectionLayerStatus(probeShadowrocketContainer: shadowrocketRunning)
+        let protection = readProtectionLayerStatus(
+            probeShadowrocketContainer: shadowrocketRunning,
+            clashVergeRuntime: clashVergeRuntime
+        )
         let tmClaudePollingEnabled = readTokenMonitorClaudePollingEnabled()
 
         let xingyunGuiPids = bundlePids["com.locklayertech.astral-win"] ?? []
@@ -889,6 +985,16 @@ enum SystemProbe {
                 routeEpoch: routeEpoch,
                 windowNodeName: windowNodeName,
                 allowSyncProbe: allowSyncNodeProbe
+            )
+        } else if clashVergeRunning && !xingyunReady && clashVergeRuntime.isSplitPinnedStrict {
+            let routeEpoch = "cv|\(clashVergeRuntime.mode)|\(clashVergeRuntime.tunEnabled)|\(clashVergeRuntime.claudeGroupCurrent)|\(clashVergeRuntime.liveClaudePinnedRuleCount)"
+            let proxyPort = clashVergeRuntime.mixedPort > 0 ? clashVergeRuntime.mixedPort : 7897
+            xingyunNodeCheck = XingyunNodeMonitor.shared.evaluateForActiveXingyun(
+                routeEpoch: routeEpoch,
+                windowNodeName: nil,
+                allowSyncProbe: allowSyncNodeProbe,
+                proxyPort: proxyPort,
+                preferIpInfoOnly: true
             )
         } else {
             XingyunNodeMonitor.shared.resetWhenXingyunInactive()
@@ -1107,7 +1213,104 @@ enum SystemProbe {
         return parseTokenMonitorClaudePollingEnabled(from: data)
     }
 
-    static func readProtectionLayerStatus(probeShadowrocketContainer: Bool = false) -> ProtectionLayerStatus {
+    static func parseClashVergeRuntime(
+        configsData: Data,
+        rulesData: Data,
+        proxiesData: Data
+    ) -> ClashVergeRuntimeStatus {
+        guard let configsObj = try? JSONSerialization.jsonObject(with: configsData) as? [String: Any],
+              let rulesObj = try? JSONSerialization.jsonObject(with: rulesData) as? [String: Any],
+              let proxiesObj = try? JSONSerialization.jsonObject(with: proxiesData) as? [String: Any] else {
+            return .empty
+        }
+
+        let mode = ((configsObj["mode"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let mixedPort = (configsObj["mixed-port"] as? Int) ?? 7897
+        let tunEnabled = ((configsObj["tun"] as? [String: Any])?["enable"] as? Bool) ?? false
+
+        let proxiesMap = (proxiesObj["proxies"] as? [String: Any]) ?? [:]
+        var claudeGroupName = ""
+        var claudeGroupType = ""
+        var claudeGroupMembers: [String] = []
+        var claudeGroupCurrent = ""
+        for (name, raw) in proxiesMap {
+            guard name.contains("Claude"), let info = raw as? [String: Any] else { continue }
+            claudeGroupName = name
+            claudeGroupType = (info["type"] as? String) ?? ""
+            claudeGroupMembers = (info["all"] as? [String]) ?? []
+            claudeGroupCurrent = (info["now"] as? String) ?? ""
+            break
+        }
+
+        let rejectKeywords: Set<String> = [
+            "anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com",
+            "clau.de", "160.79.104.0/21", "153.61.224.0/22", "2607:6bc0::/48",
+            "claude", "Claude",
+        ]
+        let ipv6RejectTargets: Set<String> = ["2607:6bc0::/48", "2607:6bc0:11::/48"]
+        var rejectCount = 0
+        var pinnedRuleCount = 0
+        var ipv6RejectCount = 0
+
+        if let rules = rulesObj["rules"] as? [[String: Any]] {
+            for r in rules {
+                let payload = ((r["payload"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let proxy = ((r["proxy"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if proxy == "REJECT" {
+                    if rejectKeywords.contains(payload) {
+                        rejectCount += 1
+                    }
+                    if ipv6RejectTargets.contains(payload) {
+                        ipv6RejectCount += 1
+                    }
+                } else if !claudeGroupName.isEmpty && proxy == claudeGroupName {
+                    pinnedRuleCount += 1
+                }
+            }
+        }
+
+        return ClashVergeRuntimeStatus(
+            isReachable: true,
+            mode: mode,
+            mixedPort: mixedPort,
+            tunEnabled: tunEnabled,
+            liveRejectRuleCount: rejectCount,
+            liveClaudePinnedRuleCount: pinnedRuleCount,
+            claudeIPv6RejectCount: ipv6RejectCount,
+            claudeGroupName: claudeGroupName,
+            claudeGroupType: claudeGroupType,
+            claudeGroupMembers: claudeGroupMembers,
+            claudeGroupCurrent: claudeGroupCurrent
+        )
+    }
+
+    static func readClashVergeRuntimeStatus() -> ClashVergeRuntimeStatus {
+        let uid = getuid()
+        let candidates = [
+            "/var/run/clash-verge-service/users/\(uid)/verge-mihomo.sock",
+            "/tmp/verge-mihomo.sock",
+        ]
+        let fm = FileManager.default
+        guard let sockPath = candidates.first(where: { fm.fileExists(atPath: $0) }) else {
+            return .empty
+        }
+        func fetch(_ path: String) -> Data? {
+            let text = runCommand("/usr/bin/curl", ["-sS", "--max-time", "1.2", "--unix-socket", sockPath, "http://localhost\(path)"])
+            guard !text.isEmpty else { return nil }
+            return text.data(using: .utf8)
+        }
+        guard let cfgData = fetch("/configs"),
+              let rulesData = fetch("/rules"),
+              let proxiesData = fetch("/proxies") else {
+            return .empty
+        }
+        return parseClashVergeRuntime(configsData: cfgData, rulesData: rulesData, proxiesData: proxiesData)
+    }
+
+    static func readProtectionLayerStatus(
+        probeShadowrocketContainer: Bool = false,
+        clashVergeRuntime: ClashVergeRuntimeStatus = .empty
+    ) -> ProtectionLayerStatus {
         let fm = FileManager.default
         let pfPath = "/etc/pf.anchors/com.local.anthropic-killswitch"
         var pfInstalled = false
@@ -1147,7 +1350,8 @@ enum SystemProbe {
             pfAnchorInstalled: pfInstalled,
             clashVergeRejectCount: cvCount,
             flClashRejectCount: flCount,
-            shadowrocket: srStatus
+            shadowrocket: srStatus,
+            clashVergeRuntime: clashVergeRuntime
         )
     }
 

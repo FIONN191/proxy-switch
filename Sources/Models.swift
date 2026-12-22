@@ -200,22 +200,79 @@ enum ShadowrocketAssets {
     """
 }
 
+struct ClashVergeRuntimeStatus: Codable, Equatable {
+    let isReachable: Bool
+    let mode: String
+    let mixedPort: Int
+    let tunEnabled: Bool
+    let liveRejectRuleCount: Int
+    let liveClaudePinnedRuleCount: Int
+    let claudeIPv6RejectCount: Int
+    let claudeGroupName: String
+    let claudeGroupType: String
+    let claudeGroupMembers: [String]
+    let claudeGroupCurrent: String
+
+    static let empty = ClashVergeRuntimeStatus(
+        isReachable: false,
+        mode: "",
+        mixedPort: 7897,
+        tunEnabled: false,
+        liveRejectRuleCount: 0,
+        liveClaudePinnedRuleCount: 0,
+        claudeIPv6RejectCount: 0,
+        claudeGroupName: "",
+        claudeGroupType: "",
+        claudeGroupMembers: [],
+        claudeGroupCurrent: ""
+    )
+
+    var isGlobalMode: Bool {
+        isReachable && mode.lowercased() == "global"
+    }
+
+    var isRuleMode: Bool {
+        isReachable && mode.lowercased() == "rule"
+    }
+
+    var isSingleResidentialNodeLocked: Bool {
+        claudeGroupType.lowercased() == "selector"
+            && claudeGroupMembers.count == 1
+            && claudeGroupCurrent == claudeGroupMembers[0]
+            && claudeGroupCurrent.contains("澳洲-住宅1")
+    }
+
+    var isSplitPinnedStrict: Bool {
+        isRuleMode
+            && isSingleResidentialNodeLocked
+            && liveClaudePinnedRuleCount >= 20
+            && claudeIPv6RejectCount >= 1
+    }
+
+    var isBlockedStrict: Bool {
+        isRuleMode && liveRejectRuleCount >= 10
+    }
+}
+
 struct ProtectionLayerStatus: Codable, Equatable {
     let pfAnchorInstalled: Bool
     let clashVergeRejectCount: Int
     let flClashRejectCount: Int
     let shadowrocket: ShadowrocketStatus
+    let clashVergeRuntime: ClashVergeRuntimeStatus
 
     init(
         pfAnchorInstalled: Bool,
         clashVergeRejectCount: Int,
         flClashRejectCount: Int,
-        shadowrocket: ShadowrocketStatus = .empty
+        shadowrocket: ShadowrocketStatus = .empty,
+        clashVergeRuntime: ClashVergeRuntimeStatus = .empty
     ) {
         self.pfAnchorInstalled = pfAnchorInstalled
         self.clashVergeRejectCount = clashVergeRejectCount
         self.flClashRejectCount = flClashRejectCount
         self.shadowrocket = shadowrocket
+        self.clashVergeRuntime = clashVergeRuntime
     }
 }
 
@@ -549,7 +606,7 @@ enum ProxyCatalog {
             appPath: "/Applications/ClashMac.app",
             bundleId: "app.clashmac",
             processNames: ["ClashMac"],
-            coreProcessNames: ["ClashMacCore", "mihomo"],
+            coreProcessNames: ["ClashMacCore"],
             tunHint: nil,
             ncServiceName: nil,
             role: .general,

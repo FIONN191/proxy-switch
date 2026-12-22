@@ -962,6 +962,99 @@ private func testAutoPopupUpdateCardAndThrottle() {
     print("PASS: testAutoPopupUpdateCardAndThrottle")
 }
 
+@MainActor
+private func testClashMacNoFalseConflictWithVergeMihomo() {
+    let snap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: ProxyCatalog.allApps,
+        runningGuiBundleIds: ["io.github.clash-verge-rev.clash-verge-rev": [8690]],
+        processRecords: [
+            ProcessRecord(pid: 9706, comm: "/Library/Application Support/clash-verge-service/cores/verge-mihomo", fullCommand: "/Library/Application Support/clash-verge-service/cores/verge-mihomo -d /tmp/rt -f /tmp/rt/config.yaml"),
+            ProcessRecord(pid: 310, comm: "app.clashmac.helper", fullCommand: "Contents/Library/LaunchServices/app.clashmac.helper"),
+        ],
+        connectedVpnServices: [],
+        utunInterfaces: [UtunInterfaceInfo(name: "utun7", ipv4: "198.18.0.1", isUp: true)],
+        systemProxy: SystemProxyState(httpEnabled: true, httpsEnabled: true, socksEnabled: true, pacEnabled: false, httpHost: "127.0.0.1", httpPort: 7897, socksHost: "127.0.0.1", socksPort: 7897),
+        dnsServers: ["114.114.114.114"],
+        anthropicSockets: [],
+        protection: ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10),
+        antifyIsIdle: false,
+        ignoreIdleAntify: true
+    ))
+    expect(snap.conflictAppIds.isEmpty, "verge-mihomo must NOT trigger false ClashMac conflict")
+    expect(snap.activeAppId == "clash-verge", "Only clash-verge should be detected as active")
+    expect(snap.verdict == .generalProtected, "Clash Verge without Claude should be generalProtected")
+    print("PASS: testClashMacNoFalseConflictWithVergeMihomo")
+}
+
+@MainActor
+private func testClashVergeLiveSplitModeAndGlobalWarning() {
+    let apps = ProxyCatalog.allApps
+    let makeConfigs = { (mode: String, tun: Bool) -> Data in
+        """
+        {"mode":"\(mode)","mixed-port":7897,"tun":{"enable":\(tun ? "true" : "false")}}
+        """.data(using: .utf8)!
+    }
+    let proxiesSplit = """
+    {"proxies":{"🔒 Claude-澳洲住宅1":{"type":"Selector","now":"🇦🇺 澳洲-住宅1 [HY2]","all":["🇦🇺 澳洲-住宅1 [HY2]"]}}}
+    """.data(using: .utf8)!
+    var splitRuleItems: [String] = [
+        "{\"type\":\"IPCIDR\",\"payload\":\"2607:6bc0::/48\",\"proxy\":\"REJECT\"}",
+        "{\"type\":\"IPCIDR\",\"payload\":\"2607:6bc0:11::/48\",\"proxy\":\"REJECT\"}",
+    ]
+    for i in 0..<25 {
+        splitRuleItems.append("{\"type\":\"DomainSuffix\",\"payload\":\"d\(i).claude.test\",\"proxy\":\"🔒 Claude-澳洲住宅1\"}")
+    }
+    let rulesSplit = "{\"rules\":[\(splitRuleItems.joined(separator: ","))]}".data(using: .utf8)!
+
+    let parsedGlobal = SystemProbe.parseClashVergeRuntime(configsData: makeConfigs("global", true), rulesData: rulesSplit, proxiesData: proxiesSplit)
+    expect(parsedGlobal.isGlobalMode && !parsedGlobal.isSplitPinnedStrict, "Global mode must set isGlobalMode and disallow split green")
+
+    let parsedSplit = SystemProbe.parseClashVergeRuntime(configsData: makeConfigs("rule", true), rulesData: rulesSplit, proxiesData: proxiesSplit)
+    expect(parsedSplit.isSplitPinnedStrict && parsedSplit.liveClaudePinnedRuleCount == 25, "Strict single-node AU residential rule mode must pass")
+
+    let proxiesLoose = """
+    {"proxies":{"🔒 Claude-澳洲住宅1":{"type":"Selector","now":"🇦🇺 澳洲-住宅1 [HY2]","all":["🇦🇺 澳洲-住宅1 [HY2]","DIRECT"]}}}
+    """.data(using: .utf8)!
+    let parsedLoose = SystemProbe.parseClashVergeRuntime(configsData: makeConfigs("rule", true), rulesData: rulesSplit, proxiesData: proxiesLoose)
+    expect(!parsedLoose.isSplitPinnedStrict, "Multi-member selector with DIRECT must NOT qualify as strict pinned split mode")
+
+    let evalCV = { (cv: ClashVergeRuntimeStatus, nodeCheck: XingyunNodeCheckStatus) -> NetworkSnapshot in
+        SnapshotEvaluator.evaluate(input: EvaluationInput(
+            timestamp: Date(),
+            installedApps: apps,
+            runningGuiBundleIds: ["io.github.clash-verge-rev.clash-verge-rev": [8690]],
+            processRecords: [ProcessRecord(pid: 9706, comm: "verge-mihomo", fullCommand: "/usr/local/bin/verge-mihomo")],
+            connectedVpnServices: [],
+            utunInterfaces: [UtunInterfaceInfo(name: "utun7", ipv4: "198.18.0.1", isUp: true)],
+            systemProxy: SystemProxyState(httpEnabled: true, httpsEnabled: true, socksEnabled: true, pacEnabled: false, httpHost: "127.0.0.1", httpPort: 7897, socksHost: "127.0.0.1", socksPort: 7897),
+            dnsServers: ["223.5.5.5"],
+            anthropicSockets: [],
+            protection: ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 0, flClashRejectCount: 10, clashVergeRuntime: cv),
+            antifyIsIdle: false,
+            ignoreIdleAntify: true,
+            xingyunNodeCheck: nodeCheck
+        ))
+    }
+
+    let globalSnap = evalCV(parsedGlobal, .notApplicable)
+    expect(globalSnap.verdict == .attention && globalSnap.headline.contains("全局模式"), "Global mode must trigger attention warning")
+
+    let matchedObs = XingyunExitObservation(
+        ip: "203.0.113.47", countryCode: "AU", country: "Australia", city: "Sydney",
+        asn: 64512, org: "Example Residential ISP", windowNodeName: nil, routeEpoch: "cv1", observedAt: Date()
+    )
+    let matchedCheck = XingyunNodeCheckStatus(verdict: .matched, enforceLock: true, pinnedNode: nil, observed: matchedObs, reason: "ok")
+    let splitSafeSnap = evalCV(parsedSplit, matchedCheck)
+    expect(splitSafeSnap.verdict == .claudeSafe && splitSafeSnap.headline.contains("澳洲-住宅1"), "Strict split mode with matched AU exit must show claudeSafe green")
+
+    let mismatchCheck = XingyunNodeCheckStatus(verdict: .mismatch, enforceLock: true, pinnedNode: nil, observed: matchedObs, reason: "wrong exit")
+    let splitMismatchSnap = evalCV(parsedSplit, mismatchCheck)
+    expect(splitMismatchSnap.verdict == .attention, "Strict split mode with mismatched exit must block green light")
+
+    print("PASS: testClashVergeLiveSplitModeAndGlobalWarning")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -983,6 +1076,8 @@ enum ProxySwitchTestRunner {
         testTokenMonitorClaudePollingParserAndAllowRule()
         testXingyunPinnedNodeStrictVerification()
         testAutoPopupUpdateCardAndThrottle()
+        testClashMacNoFalseConflictWithVergeMihomo()
+        testClashVergeLiveSplitModeAndGlobalWarning()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }

@@ -180,12 +180,21 @@ struct MainWindowView: View {
             )
             dividerV
             let sr = engine.snapshot.protection.shadowrocket
+            let cv = engine.snapshot.protection.clashVergeRuntime
             let srLabel = sr.isProtected ? "SR✓" : (sr.isDeferred ? "SR(按需)" : "SR(\(sr.routingMethod))")
+            let cvLabel: String = {
+                if cv.isGlobalMode { return "CV 全局(失效!)" }
+                if cv.isSplitPinnedStrict { return "CV 分流(\(cv.liveClaudePinnedRuleCount)条)" }
+                if cv.isReachable && cv.isBlockedStrict { return "CV 拦截(\(cv.liveRejectRuleCount)/10)" }
+                return "CV \(engine.snapshot.protection.clashVergeRejectCount)/10"
+            }()
+            let cvHealthy = cv.isSplitPinnedStrict
+                || (cv.isReachable ? cv.isBlockedStrict : engine.snapshot.protection.clashVergeRejectCount >= 10)
             telemetryCell(
                 title: "三层防封护盾",
                 value: engine.snapshot.protection.pfAnchorInstalled ? "pf 物理拦截 已装" : "pf 未安装",
-                sub: "CV \(engine.snapshot.protection.clashVergeRejectCount)/10 · Fl \(engine.snapshot.protection.flClashRejectCount)/10 · \(srLabel)",
-                dotColor: (engine.snapshot.protection.pfAnchorInstalled && engine.snapshot.protection.clashVergeRejectCount >= 10 && engine.snapshot.protection.flClashRejectCount >= 10 && (sr.isProtected || sr.isDeferred))
+                sub: "\(cvLabel) · Fl \(engine.snapshot.protection.flClashRejectCount)/10 · \(srLabel)",
+                dotColor: (engine.snapshot.protection.pfAnchorInstalled && cvHealthy && engine.snapshot.protection.flClashRejectCount >= 10 && (sr.isProtected || sr.isDeferred))
                     ? EgoTheme.green : EgoTheme.amber
             )
             dividerV
@@ -509,7 +518,9 @@ struct MainWindowView: View {
         }
 
         let nodeCheck = engine.snapshot.xingyunNodeCheck
-        if engine.snapshot.activeAppId == "xingyun" && nodeCheck.blocksClaudeSafe && nodeCheck.verdict != .verifying {
+        let nodeCheckApplies = (engine.snapshot.activeAppId == "xingyun")
+            || (engine.snapshot.activeAppId == "clash-verge" && engine.snapshot.protection.clashVergeRuntime.isSplitPinnedStrict)
+        if nodeCheckApplies && nodeCheck.blocksClaudeSafe && nodeCheck.verdict != .verifying {
             let isMismatch = (nodeCheck.verdict == .mismatch)
             let accent = isMismatch ? EgoTheme.red : EgoTheme.amber
             HStack(spacing: 12) {
@@ -616,6 +627,7 @@ struct MainWindowView: View {
                         isPinned: true,
                         ignoreIdleAntify: engine.ignoreIdleAntify,
                         shadowrocket: engine.snapshot.protection.shadowrocket,
+                        clashVergeRuntime: engine.snapshot.protection.clashVergeRuntime,
                         isSwitching: engine.isSwitching,
                         onSwitch: { engine.requestSwitch(to: status.profile) },
                         onTogglePin: { engine.togglePin(status.profile.id) }
@@ -669,6 +681,7 @@ struct MainWindowView: View {
                             isPinned: false,
                             ignoreIdleAntify: engine.ignoreIdleAntify,
                             shadowrocket: engine.snapshot.protection.shadowrocket,
+                            clashVergeRuntime: engine.snapshot.protection.clashVergeRuntime,
                             isSwitching: engine.isSwitching,
                             onSwitch: { engine.requestSwitch(to: status.profile) },
                             onTogglePin: { engine.togglePin(status.profile.id) }
@@ -780,7 +793,9 @@ struct MainWindowView: View {
                     Spacer(minLength: 8)
 
                     HStack(spacing: 6) {
-                        if pinnedNode == nil && engine.snapshot.activeAppId == "xingyun" {
+                        let canPinNow = (engine.snapshot.activeAppId == "xingyun")
+                            || (engine.snapshot.activeAppId == "clash-verge" && engine.snapshot.protection.clashVergeRuntime.isSplitPinnedStrict)
+                        if pinnedNode == nil && canPinNow {
                             Button(engine.isPinningXingyunNode ? "探测中…" : "锁定当前节点") {
                                 engine.pinCurrentXingyunNode()
                             }
@@ -794,7 +809,7 @@ struct MainWindowView: View {
                             .disabled(engine.isPinningXingyunNode)
                         }
 
-                        if engine.snapshot.activeAppId == "xingyun" {
+                        if canPinNow {
                             Button("复核") {
                                 engine.refreshNow(forceNodeProbe: true)
                             }
@@ -1138,6 +1153,7 @@ struct ProxyRowView: View {
     let isPinned: Bool
     let ignoreIdleAntify: Bool
     let shadowrocket: ShadowrocketStatus
+    var clashVergeRuntime: ClashVergeRuntimeStatus = .empty
     let isSwitching: Bool
     let onSwitch: () -> Void
     let onTogglePin: () -> Void
@@ -1147,6 +1163,10 @@ struct ProxyRowView: View {
     }
 
     private var roleBadgeText: String {
+        if status.profile.id == "clash-verge" {
+            if clashVergeRuntime.isGlobalMode { return "全局模式 · 规则已跳过" }
+            if clashVergeRuntime.isSplitPinnedStrict { return "分流：Claude 锁澳洲住宅1" }
+        }
         if status.profile.id == "shadowrocket" {
             return shadowrocket.isProtected ? "国内外分流 · 已屏蔽 Claude" : "需配分流 / 防Claude模块"
         }
@@ -1154,6 +1174,10 @@ struct ProxyRowView: View {
     }
 
     private var roleColor: Color {
+        if status.profile.id == "clash-verge" {
+            if clashVergeRuntime.isGlobalMode { return EgoTheme.red }
+            if clashVergeRuntime.isSplitPinnedStrict { return EgoTheme.green }
+        }
         if status.profile.id == "shadowrocket" {
             return shadowrocket.isProtected ? EgoTheme.blue5 : EgoTheme.amber
         }
@@ -1240,6 +1264,15 @@ struct ProxyRowView: View {
         }
         if status.vpnConnected {
             parts.append("macOS VPN 已连接")
+        }
+        if status.profile.id == "clash-verge" && clashVergeRuntime.isReachable {
+            if clashVergeRuntime.isGlobalMode {
+                parts.append("mode=global (请切回 rule)")
+            } else if clashVergeRuntime.isSplitPinnedStrict {
+                parts.append("rule · \(clashVergeRuntime.liveClaudePinnedRuleCount)条分流 · TUN:\(clashVergeRuntime.tunEnabled ? "开" : "关")")
+            } else if clashVergeRuntime.isBlockedStrict {
+                parts.append("rule · REJECT \(clashVergeRuntime.liveRejectRuleCount)")
+            }
         }
         if status.profile.id == "shadowrocket" {
             if shadowrocket.isDeferred && parts.isEmpty {
