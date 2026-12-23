@@ -469,7 +469,7 @@ struct MainWindowView: View {
             .overlay(EgoTheme.cardShape(10).strokeBorder(EgoTheme.amber.opacity(0.45), lineWidth: 1))
         }
 
-        if xingyunAutoStart.autoStartAndConnectEnabled && !xingyunAutoStart.accessibilityGranted {
+        if xingyunAutoStart.autoStartAndConnectEnabled && xingyunAutoStart.targetNeedsAccessibility {
             HStack(spacing: 12) {
                 Circle().fill(EgoTheme.amber).frame(width: 9, height: 9)
                 VStack(alignment: .leading, spacing: 2) {
@@ -698,17 +698,25 @@ struct MainWindowView: View {
     private var xingyunAutoStartSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("星云专属节点锁定 & 开机自启")
+                Text("专属节点锁定 & 开机自启")
                     .font(.system(size: 14, weight: .semibold))
                     .fontWidth(.expanded)
                     .foregroundColor(EgoTheme.blue8)
                 Spacer()
                 let badgeText: String = {
-                    if !xingyunAutoStart.accessibilityGranted {
+                    if xingyunAutoStart.autoStartAndConnectEnabled && !xingyunAutoStart.targetAppInstalled {
+                        return "目标软件未找到"
+                    }
+                    if xingyunAutoStart.targetNeedsAccessibility {
                         return "待授权辅助功能"
                     }
                     if xingyunAutoStart.autoStartAndConnectEnabled {
-                        return xingyunAutoStart.launchAgentInstalled ? "LaunchAgent 已装 · 已授权" : "自启待修复"
+                        if !xingyunAutoStart.launchAgentInstalled {
+                            return "自启待修复"
+                        }
+                        return xingyunAutoStart.selectedTarget.isXingyun
+                            ? "LaunchAgent 已装 · 已授权"
+                            : "LaunchAgent 已装 · \(xingyunAutoStart.selectedTarget.name)"
                     }
                     return "未开启开机自启"
                 }()
@@ -724,7 +732,7 @@ struct MainWindowView: View {
                     Text(badgeText)
                         .font(.system(size: 10.5))
                         .foregroundColor(
-                            !xingyunAutoStart.accessibilityGranted
+                            (xingyunAutoStart.targetNeedsAccessibility || (xingyunAutoStart.autoStartAndConnectEnabled && !xingyunAutoStart.targetAppInstalled))
                                 ? EgoTheme.amber
                                 : (xingyunAutoStart.autoStartAndConnectEnabled && xingyunAutoStart.launchAgentInstalled ? EgoTheme.greenDark : EgoTheme.text3)
                         )
@@ -734,7 +742,7 @@ struct MainWindowView: View {
 
             let statusColor: Color = {
                 if xingyunAutoStart.isConnecting { return EgoTheme.blue5 }
-                if !xingyunAutoStart.accessibilityGranted { return EgoTheme.amber }
+                if !xingyunAutoStart.targetAppInstalled || xingyunAutoStart.targetNeedsAccessibility { return EgoTheme.amber }
                 if xingyunAutoStart.autoStartAndConnectEnabled && xingyunAutoStart.launchAgentInstalled {
                     return EgoTheme.greenDark
                 }
@@ -820,14 +828,59 @@ struct MainWindowView: View {
 
                 Divider().background(EgoTheme.hairline)
 
+                let availableTargets = XingyunAutoConnectEvaluator.availableTargets(
+                    installedApps: engine.installedApps,
+                    selected: xingyunAutoStart.selectedTarget
+                )
+
                 HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Toggle(isOn: $xingyunAutoStart.autoStartAndConnectEnabled) {
-                            Text("开机自动启动并连接星云（切回星云时亦自动点连接）")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(EgoTheme.text1)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Toggle(isOn: $xingyunAutoStart.autoStartAndConnectEnabled) {
+                                Text("开机自动启动")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(EgoTheme.text1)
+                            }
+                            .toggleStyle(.checkbox)
+
+                            Menu {
+                                ForEach(availableTargets) { target in
+                                    Button {
+                                        xingyunAutoStart.selectTarget(target)
+                                    } label: {
+                                        if target.id == xingyunAutoStart.selectedTarget.id && target.appPath == xingyunAutoStart.selectedTarget.appPath {
+                                            Label(target.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(target.name)
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Button("选择其他代理软件…") {
+                                    xingyunAutoStart.chooseCustomTargetApp()
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(xingyunAutoStart.selectedTarget.name)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundColor(EgoTheme.blue8)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundColor(EgoTheme.blue8)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3)
+                                .background(EgoTheme.blue0)
+                                .clipShape(Capsule(style: .circular))
+                                .overlay(Capsule(style: .circular).strokeBorder(EgoTheme.blue8.opacity(0.32), lineWidth: 1))
+                            }
+                            .menuStyle(.button)
+                            .buttonStyle(.plain)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help("选择登录后自动启动的代理软件（支持已识别代理或手动选取其他 .app）")
                         }
-                        .toggleStyle(.checkbox)
 
                         Text(xingyunAutoStart.statusDetail)
                             .font(.system(size: 11))
@@ -838,18 +891,25 @@ struct MainWindowView: View {
                     Spacer(minLength: 8)
 
                     HStack(spacing: 8) {
-                        if !xingyunAutoStart.accessibilityGranted {
+                        if xingyunAutoStart.targetNeedsAccessibility {
                             Button("授权辅助功能") {
                                 xingyunAutoStart.requestAccessibilityPermission()
                             }
                             .buttonStyle(EgoOutlinePillButtonStyle(compact: true))
                         }
 
-                        Button(xingyunAutoStart.isConnecting ? "连接中…" : "立即自动连接") {
+                        let actionTitle: String = {
+                            if xingyunAutoStart.selectedTarget.isXingyun {
+                                return xingyunAutoStart.isConnecting ? "连接中…" : "立即自动连接"
+                            }
+                            return xingyunAutoStart.isConnecting ? "启动中…" : "立即启动"
+                        }()
+
+                        Button(actionTitle) {
                             let ignoreIdle = engine.ignoreIdleAntify
                             let dryRun = engine.dryRunMode
                             xingyunAutoStart.performAutoConnect(
-                                trigger: "手动连接",
+                                trigger: xingyunAutoStart.selectedTarget.isXingyun ? "手动连接" : "手动启动",
                                 dryRun: dryRun,
                                 waitForNetwork: false,
                                 snapshotProvider: {

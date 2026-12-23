@@ -2,9 +2,40 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import UniformTypeIdentifiers
+
+struct LoginAutoStartTarget: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let appPath: String
+    let bundleId: String
+
+    var isXingyun: Bool {
+        id == "xingyun"
+            || bundleId == XingyunAutoConnectEvaluator.xingyunBundleId
+            || appPath == XingyunAutoConnectEvaluator.xingyunAppPath
+    }
+
+    static let xingyun = LoginAutoStartTarget(
+        id: "xingyun",
+        name: "星云加速器",
+        appPath: XingyunAutoConnectEvaluator.xingyunAppPath,
+        bundleId: XingyunAutoConnectEvaluator.xingyunBundleId
+    )
+
+    static func fromProfile(_ profile: ProxyAppProfile) -> LoginAutoStartTarget {
+        LoginAutoStartTarget(
+            id: profile.id,
+            name: profile.name,
+            appPath: profile.appPath,
+            bundleId: profile.bundleId
+        )
+    }
+}
 
 enum AutoConnectDecision: Equatable, Sendable {
     case alreadyConnected(tunName: String)
+    case alreadyRunning(appName: String)
     case skipConflict(otherAppNames: [String])
     case skipAlreadyConnecting
     case proceed
@@ -84,6 +115,73 @@ enum XingyunAutoConnectEvaluator {
         return .proceed
     }
 
+    static func matchesTarget(_ status: RuntimeAppStatus, target: LoginAutoStartTarget) -> Bool {
+        status.profile.id == target.id
+            || (!target.bundleId.isEmpty && status.profile.bundleId == target.bundleId)
+            || status.profile.appPath == target.appPath
+    }
+
+    static func shouldTriggerGenericAutoLaunch(
+        target: LoginAutoStartTarget,
+        snapshot: NetworkSnapshot
+    ) -> AutoConnectDecision {
+        let activeOthers = snapshot.appStatuses.filter {
+            !matchesTarget($0, target: target) && $0.isEffectiveActive(ignoreIdleAntify: snapshot.ignoreIdleAntify)
+        }
+        if !activeOthers.isEmpty {
+            return .skipConflict(otherAppNames: activeOthers.map(\.profile.name))
+        }
+        if let targetStatus = snapshot.appStatuses.first(where: { matchesTarget($0, target: target) }),
+           targetStatus.isRunningAny {
+            return .alreadyRunning(appName: target.name)
+        }
+        return .proceed
+    }
+
+    static func defaultTarget(installedApps: [ProxyAppProfile]) -> LoginAutoStartTarget {
+        if let xingyun = installedApps.first(where: { $0.id == "xingyun" }) {
+            return LoginAutoStartTarget.fromProfile(xingyun)
+        }
+        if let clashVerge = installedApps.first(where: { $0.id == "clash-verge" }) {
+            return LoginAutoStartTarget.fromProfile(clashVerge)
+        }
+        if let first = installedApps.first {
+            return LoginAutoStartTarget.fromProfile(first)
+        }
+        return .xingyun
+    }
+
+    static func availableTargets(
+        installedApps: [ProxyAppProfile],
+        selected: LoginAutoStartTarget?
+    ) -> [LoginAutoStartTarget] {
+        var list = installedApps.map(LoginAutoStartTarget.fromProfile)
+        if let selected,
+           !list.contains(where: { $0.id == selected.id || $0.appPath == selected.appPath }) {
+            list.append(selected)
+        }
+        return list
+    }
+
+    static func makeCustomTarget(from appURL: URL) -> LoginAutoStartTarget? {
+        guard appURL.pathExtension.lowercased() == "app" else { return nil }
+        let path = appURL.standardizedFileURL.path
+        let bundle = Bundle(url: appURL)
+        let bundleId = bundle?.bundleIdentifier ?? ""
+        let rawName = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? appURL.deletingPathExtension().lastPathComponent
+        let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = cleanName.isEmpty ? appURL.deletingPathExtension().lastPathComponent : cleanName
+        let id = bundleId.isEmpty ? "custom:\(path)" : "custom:\(bundleId)"
+        return LoginAutoStartTarget(
+            id: id,
+            name: finalName,
+            appPath: path,
+            bundleId: bundleId
+        )
+    }
+
     static func computeConnectButtonPoint(windowBounds: CGRect) -> CGPoint {
         CGPoint(
             x: windowBounds.origin.x + windowBounds.width * 0.50,
@@ -156,6 +254,7 @@ enum XingyunAutoConnectEvaluator {
 @MainActor
 final class XingyunAutoStartManager: ObservableObject {
     nonisolated static let enabledKey = "ProxySwitchXingyunLoginAutoConnect"
+    nonisolated static let targetKey = "ProxySwitchLoginAutoStartTargetJSON"
 
     @Published var autoStartAndConnectEnabled: Bool {
         didSet {
@@ -164,39 +263,99 @@ final class XingyunAutoStartManager: ObservableObject {
             syncLaunchAgent(enabled: autoStartAndConnectEnabled)
         }
     }
+    @Published private(set) var selectedTarget: LoginAutoStartTarget
     @Published private(set) var launchAgentInstalled: Bool = false
     @Published private(set) var accessibilityGranted: Bool = false
+    @Published private(set) var targetAppInstalled: Bool = false
     @Published private(set) var isConnecting: Bool = false
     @Published private(set) var statusDetail: String = ""
+
+    var targetNeedsAccessibility: Bool {
+        selectedTarget.isXingyun && !accessibilityGranted
+    }
 
     var onLog: ((SwitchLogEntry.Level, String) -> Void)?
     var onAccessibilityBlockedAtLogin: (() -> Void)?
 
     private let isPreviewMode: Bool
+    private let shouldObserveSystem: Bool
     private let userDefaults: UserDefaults
     private let bundleURL: URL
 
     init(
         startObserving: Bool = true,
         userDefaults: UserDefaults = .standard,
-        bundleURL: URL = Bundle.main.bundleURL
+        bundleURL: URL = Bundle.main.bundleURL,
+        installedApps: [ProxyAppProfile]? = nil,
+        isPreviewMode: Bool = false
     ) {
-        self.isPreviewMode = !startObserving
+        self.isPreviewMode = isPreviewMode
+        self.shouldObserveSystem = startObserving && !isPreviewMode
         self.userDefaults = userDefaults
         self.bundleURL = bundleURL
         self.autoStartAndConnectEnabled = userDefaults.bool(forKey: Self.enabledKey)
-        if startObserving {
+        if let data = userDefaults.data(forKey: Self.targetKey),
+           let decoded = try? JSONDecoder().decode(LoginAutoStartTarget.self, from: data) {
+            self.selectedTarget = decoded
+        } else {
+            let apps = installedApps ?? (startObserving ? ProxyCatalog.installedApps() : [])
+            self.selectedTarget = XingyunAutoConnectEvaluator.defaultTarget(installedApps: apps)
+        }
+        if self.shouldObserveSystem {
             refreshStatus()
         }
     }
 
     static func makeSanitizedPreview() -> XingyunAutoStartManager {
-        let manager = XingyunAutoStartManager(startObserving: false)
+        let manager = XingyunAutoStartManager(startObserving: false, isPreviewMode: true)
+        manager.selectedTarget = .xingyun
         manager.autoStartAndConnectEnabled = true
         manager.launchAgentInstalled = true
         manager.accessibilityGranted = true
-        manager.statusDetail = "已配置登录自启；星云未连接时将自动唤醒并点击连接"
+        manager.targetAppInstalled = true
+        manager.statusDetail = "已就绪：登录后自动启动并连接「星云加速器」（已连则跳过）"
         return manager
+    }
+
+    func selectTarget(_ target: LoginAutoStartTarget) {
+        guard selectedTarget != target else { return }
+        selectedTarget = target
+        if !isPreviewMode, let data = try? JSONEncoder().encode(target) {
+            userDefaults.set(data, forKey: Self.targetKey)
+            if shouldObserveSystem {
+                let note = target.isXingyun
+                    ? "开机自启目标已切换为「\(target.name)」（登录与切回时将自动点连接，需辅助功能权限）。"
+                    : "开机自启目标已切换为「\(target.name)」（登录后自动启动，无需辅助功能权限）。"
+                onLog?(.info, note)
+                Self.appendFileLog("Selected login autostart target: name=\(target.name) path=\(target.appPath)")
+            }
+        }
+        if shouldObserveSystem {
+            refreshStatus()
+        }
+    }
+
+    func chooseCustomTargetApp() {
+        guard !isPreviewMode else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择开机自动启动的代理软件"
+        panel.message = "请选择一个 macOS 应用程序（.app）"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if let target = XingyunAutoConnectEvaluator.makeCustomTarget(from: url) {
+            if let catalogMatch = ProxyCatalog.allApps.first(where: {
+                $0.appPath == target.appPath || (!target.bundleId.isEmpty && $0.bundleId == target.bundleId)
+            }) {
+                selectTarget(LoginAutoStartTarget.fromProfile(catalogMatch))
+            } else {
+                selectTarget(target)
+            }
+        }
     }
 
     func refreshStatus() {
@@ -205,24 +364,41 @@ final class XingyunAutoStartManager: ObservableObject {
             atPath: XingyunAutoConnectEvaluator.launchAgentURL().path
         )
         accessibilityGranted = AXIsProcessTrusted()
+        targetAppInstalled = FileManager.default.fileExists(atPath: selectedTarget.appPath)
 
-        if isConnecting {
-            statusDetail = "正在自动唤醒星云并执行安全连接…"
-        } else if !accessibilityGranted {
-            statusDetail = autoStartAndConnectEnabled
-                ? "自启已开，但当前版本签名需在「辅助功能」先移除再重加 ProxySwitch"
-                : "需授予「辅助功能」权限以支持自动点击星云连接按钮"
-        } else if autoStartAndConnectEnabled {
-            statusDetail = launchAgentInstalled
-                ? "已就绪：登录后自动启动并连接星云（已连则自动跳过，不误断开）"
-                : "开关已开启，但 LaunchAgent 文件未找到，请重切开关以修复"
+        if selectedTarget.isXingyun {
+            if isConnecting {
+                statusDetail = "正在自动唤醒星云并执行安全连接…"
+            } else if !targetAppInstalled {
+                statusDetail = "未找到「\(selectedTarget.name)」（\(selectedTarget.appPath)），请重新选择代理软件"
+            } else if !accessibilityGranted {
+                statusDetail = autoStartAndConnectEnabled
+                    ? "自启已开，但当前版本签名需在「辅助功能」先移除再重加 ProxySwitch"
+                    : "已选星云加速器：需授予「辅助功能」权限以支持自动点击连接按钮"
+            } else if autoStartAndConnectEnabled {
+                statusDetail = launchAgentInstalled
+                    ? "已就绪：登录后自动启动并连接星云（已连则自动跳过，不误断开）"
+                    : "开关已开启，但 LaunchAgent 文件未找到，请重切开关以修复"
+            } else {
+                statusDetail = "未开启开机自启；开启后将在登录与切回星云时自动点连接"
+            }
         } else {
-            statusDetail = "未开启开机自启；开启后将在登录与切回星云时自动点连接"
+            if isConnecting {
+                statusDetail = "正在启动「\(selectedTarget.name)」…"
+            } else if !targetAppInstalled {
+                statusDetail = "未找到「\(selectedTarget.name)」（\(selectedTarget.appPath)），请重新选择代理软件"
+            } else if autoStartAndConnectEnabled {
+                statusDetail = launchAgentInstalled
+                    ? "已就绪：登录后自动启动「\(selectedTarget.name)」（无需辅助功能，已运行或有其他代理时跳过）"
+                    : "开关已开启，但 LaunchAgent 文件未找到，请重切开关以修复"
+            } else {
+                statusDetail = "未开启开机自启；开启后将在登录时自动启动「\(selectedTarget.name)」（无需辅助功能）"
+            }
         }
     }
 
     func syncLaunchAgent(enabled: Bool) {
-        guard !isPreviewMode else { return }
+        guard shouldObserveSystem else { return }
         let plistURL = XingyunAutoConnectEvaluator.launchAgentURL()
         let fm = FileManager.default
 
@@ -232,8 +408,8 @@ final class XingyunAutoStartManager: ObservableObject {
                 let appPath = XingyunAutoConnectEvaluator.resolveInstallAppPath(runningBundleURL: bundleURL, fileManager: fm)
                 let xml = XingyunAutoConnectEvaluator.renderLaunchAgentPlist(appPath: appPath)
                 try xml.write(to: plistURL, atomically: true, encoding: .utf8)
-                onLog?(.ok, "已启用星云开机自启并写入 LaunchAgent（将在下次登录时自动拉起）。")
-                Self.appendFileLog("LaunchAgent enabled for appPath=\(appPath)")
+                onLog?(.ok, "已启用「\(selectedTarget.name)」开机自启并写入 LaunchAgent（将在下次登录时自动拉起）。")
+                Self.appendFileLog("LaunchAgent enabled for appPath=\(appPath) target=\(selectedTarget.name)")
             } catch {
                 onLog?(.error, "写入 LaunchAgent 失败：\(error.localizedDescription)")
                 Self.appendFileLog("LaunchAgent write error: \(error.localizedDescription)")
@@ -247,7 +423,7 @@ final class XingyunAutoStartManager: ObservableObject {
                 "/bin/launchctl",
                 ["bootout", "gui/\(uid)/\(XingyunAutoConnectEvaluator.launchAgentLabel)"]
             )
-            onLog?(.info, "已关闭星云开机自启并清理 LaunchAgent。")
+            onLog?(.info, "已关闭「\(selectedTarget.name)」开机自启并清理 LaunchAgent。")
             Self.appendFileLog("LaunchAgent disabled and removed")
         }
         refreshStatus()
@@ -284,12 +460,29 @@ final class XingyunAutoStartManager: ObservableObject {
         snapshotProvider: @escaping @Sendable () -> NetworkSnapshot
     ) {
         guard !isPreviewMode, !isConnecting else { return }
+        let target = selectedTarget
+        if !target.isXingyun {
+            performGenericAutoLaunch(
+                target: target,
+                trigger: trigger,
+                dryRun: dryRun,
+                waitForNetwork: waitForNetwork,
+                snapshotProvider: snapshotProvider
+            )
+            return
+        }
         Self.appendFileLog("[\(trigger)] performAutoConnect invoked (dryRun=\(dryRun), waitForNetwork=\(waitForNetwork))")
 
         let initialDecision = XingyunAutoConnectEvaluator.shouldTriggerAutoConnect(snapshot: snapshotProvider())
         switch initialDecision {
         case .alreadyConnected(let tunName):
             let msg = "[\(trigger)] 星云已处于连接状态（\(tunName) · 172.18.0.1），跳过点击。"
+            onLog?(.ok, msg)
+            Self.appendFileLog(msg)
+            refreshStatus()
+            return
+        case .alreadyRunning(let appName):
+            let msg = "[\(trigger)] 「\(appName)」已在运行，跳过重复启动。"
             onLog?(.ok, msg)
             Self.appendFileLog(msg)
             refreshStatus()
@@ -364,7 +557,144 @@ final class XingyunAutoStartManager: ObservableObject {
         }
     }
 
+    private func performGenericAutoLaunch(
+        target: LoginAutoStartTarget,
+        trigger: String,
+        dryRun: Bool,
+        waitForNetwork: Bool,
+        snapshotProvider: @escaping @Sendable () -> NetworkSnapshot
+    ) {
+        Self.appendFileLog("[\(trigger)] performGenericAutoLaunch target=\(target.name) path=\(target.appPath) dryRun=\(dryRun) waitForNetwork=\(waitForNetwork)")
+
+        let initialDecision = XingyunAutoConnectEvaluator.shouldTriggerGenericAutoLaunch(target: target, snapshot: snapshotProvider())
+        switch initialDecision {
+        case .alreadyRunning(let appName), .alreadyConnected(let appName):
+            let msg = "[\(trigger)] 「\(appName)」已在运行，跳过重复启动。"
+            onLog?(.ok, msg)
+            Self.appendFileLog(msg)
+            refreshStatus()
+            return
+        case .skipConflict(let others):
+            let msg = "[\(trigger)] 检测到其它代理运行中（\(others.joined(separator: "、"))），已跳过自动启动「\(target.name)」以防冲突。"
+            onLog?(.warn, msg)
+            Self.appendFileLog(msg)
+            refreshStatus()
+            return
+        case .skipAlreadyConnecting, .proceed:
+            break
+        }
+
+        if Self.isTargetAppRunning(target) {
+            let msg = "[\(trigger)] 「\(target.name)」已在运行，跳过重复启动。"
+            onLog?(.ok, msg)
+            Self.appendFileLog(msg)
+            refreshStatus()
+            return
+        }
+
+        if dryRun {
+            onLog?(.info, "[演练模式 1/2][\(trigger)] 将校验无其它代理冲突且「\(target.name)」尚未运行。")
+            onLog?(.info, "[演练模式 2/2][\(trigger)] 将启动 \(target.appPath) 并等待主进程就绪（演练已跳过实际启动）。")
+            Self.appendFileLog("[\(trigger)] Dry-run completed for generic target \(target.name)")
+            return
+        }
+
+        guard FileManager.default.fileExists(atPath: target.appPath) else {
+            let msg = "[\(trigger)] 未找到「\(target.name)」（\(target.appPath)），无法自动启动。"
+            onLog?(.error, msg)
+            Self.appendFileLog(msg)
+            refreshStatus()
+            return
+        }
+
+        isConnecting = true
+        refreshStatus()
+        onLog?(.info, "[\(trigger)] 正在自动启动「\(target.name)」…")
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isConnecting = false
+                self.refreshStatus()
+            }
+
+            let outcome = await Task.detached(priority: .userInitiated) {
+                Self.executeGenericAutoLaunchFlow(
+                    target: target,
+                    trigger: trigger,
+                    waitForNetwork: waitForNetwork,
+                    snapshotProvider: snapshotProvider
+                )
+            }.value
+
+            Self.appendFileLog("[\(trigger)] Outcome(\(outcome.level.rawValue)): \(outcome.message)")
+            self.onLog?(outcome.level, outcome.message)
+        }
+    }
+
     // MARK: - Detached GUI Automation Flow
+
+    nonisolated private static func executeGenericAutoLaunchFlow(
+        target: LoginAutoStartTarget,
+        trigger: String,
+        waitForNetwork: Bool,
+        snapshotProvider: @Sendable () -> NetworkSnapshot
+    ) -> (level: SwitchLogEntry.Level, message: String) {
+        if waitForNetwork {
+            var routeReady = false
+            for sec in 0..<20 {
+                if hasDefaultIPv4Route() {
+                    appendFileLog("[\(trigger)] Default IPv4 route ready after \(sec)s")
+                    routeReady = true
+                    break
+                }
+                Thread.sleep(forTimeInterval: 1.0)
+            }
+            if !routeReady {
+                appendFileLog("[\(trigger)] Default IPv4 route timed out after 20s; proceeding to launch \(target.name)")
+            }
+        }
+
+        switch XingyunAutoConnectEvaluator.shouldTriggerGenericAutoLaunch(target: target, snapshot: snapshotProvider()) {
+        case .alreadyRunning(let appName), .alreadyConnected(let appName):
+            return (.ok, "[\(trigger)] 「\(appName)」已在运行，跳过重复启动。")
+        case .skipConflict(let others):
+            return (.warn, "[\(trigger)] 检测到其它代理（\(others.joined(separator: "、"))）正在运行，已中止自动启动「\(target.name)」。")
+        case .skipAlreadyConnecting, .proceed:
+            break
+        }
+
+        if isTargetAppRunning(target) {
+            return (.ok, "[\(trigger)] 「\(target.name)」已在运行，跳过重复启动。")
+        }
+
+        let res = runCommand("/usr/bin/open", ["-a", target.appPath])
+        if res.exitCode != 0 {
+            return (.error, "[\(trigger)] 启动「\(target.name)」失败（退出码 \(res.exitCode)），请检查路径 \(target.appPath)。")
+        }
+
+        for _ in 0..<16 {
+            Thread.sleep(forTimeInterval: 0.5)
+            if isTargetAppRunning(target) {
+                return (.ok, "[\(trigger)] 已自动启动「\(target.name)」。")
+            }
+        }
+        return (.warn, "[\(trigger)] 已向系统发送启动「\(target.name)」指令，但暂未检测到进程，请点「自启日志」排查。")
+    }
+
+    nonisolated private static func isTargetAppRunning(_ target: LoginAutoStartTarget) -> Bool {
+        if !target.bundleId.isEmpty {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleId)
+            if apps.contains(where: { !$0.isTerminated }) {
+                return true
+            }
+        }
+        let targetStd = URL(fileURLWithPath: target.appPath).standardizedFileURL.path
+        return NSWorkspace.shared.runningApplications.contains { app in
+            guard !app.isTerminated, let url = app.bundleURL else { return false }
+            return url.standardizedFileURL.path == targetStd
+        }
+    }
 
     nonisolated private static func executeAutoConnectFlow(
         trigger: String,
@@ -389,6 +719,8 @@ final class XingyunAutoStartManager: ObservableObject {
         switch XingyunAutoConnectEvaluator.shouldTriggerAutoConnect(snapshot: snapshotProvider()) {
         case .alreadyConnected(let tunName):
             return (.ok, "[\(trigger)] 星云已处于连接状态（\(tunName) · 172.18.0.1），跳过点击。")
+        case .alreadyRunning(let appName):
+            return (.ok, "[\(trigger)] 「\(appName)」已在运行，跳过重复启动。")
         case .skipConflict(let others):
             return (.warn, "[\(trigger)] 检测到其它代理（\(others.joined(separator: "、"))）正在运行，已中止自动连接星云。")
         case .skipAlreadyConnecting, .proceed:
@@ -413,6 +745,8 @@ final class XingyunAutoStartManager: ObservableObject {
             case .alreadyConnected(let tunName):
                 hideXingyunWindow(pid: pid)
                 return (.ok, "[\(trigger)] 星云已自动连接并就绪（\(tunName) · 172.18.0.2）。")
+            case .alreadyRunning(let appName):
+                return (.ok, "[\(trigger)] 「\(appName)」已在运行，跳过重复启动。")
             case .skipConflict(let others):
                 return (.warn, "[\(trigger)] 检测到其它代理（\(others.joined(separator: "、"))）接入，已停止自动连接。")
             case .skipAlreadyConnecting:

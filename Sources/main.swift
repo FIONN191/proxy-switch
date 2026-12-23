@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         engine.onXingyunLaunchedReadyForAutoConnect = { [weak self] in
             guard let self,
                   self.xingyunAutoStart.autoStartAndConnectEnabled,
+                  self.xingyunAutoStart.selectedTarget.isXingyun,
                   self.xingyunAutoStart.accessibilityGranted else { return }
             let ignoreIdle = self.engine.ignoreIdleAntify
             self.xingyunAutoStart.performAutoConnect(

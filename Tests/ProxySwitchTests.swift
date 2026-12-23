@@ -1055,6 +1055,92 @@ private func testClashVergeLiveSplitModeAndGlobalWarning() {
     print("PASS: testClashVergeLiveSplitModeAndGlobalWarning")
 }
 
+@MainActor
+private func testLoginAutoStartTargetSelectionAndPersistence() {
+    let apps = makeSampleApps()
+    let clashVerge = apps.first { $0.id == "clash-verge" }!
+    let customApp = LoginAutoStartTarget(
+        id: "custom:com.example.myproxy",
+        name: "MyProxy",
+        appPath: "/Applications/MyProxy.app",
+        bundleId: "com.example.myproxy"
+    )
+
+    // 1. defaultTarget prefers Xingyun if present, else Clash Verge
+    expect(XingyunAutoConnectEvaluator.defaultTarget(installedApps: apps).id == "xingyun", "defaultTarget should prefer Xingyun when installed")
+    let noXingyun = apps.filter { $0.id != "xingyun" }
+    expect(XingyunAutoConnectEvaluator.defaultTarget(installedApps: noXingyun).id == "clash-verge", "defaultTarget should fall back to Clash Verge when Xingyun absent")
+
+    // 2. availableTargets merges custom app without duplicating catalog entries
+    let listWithCustom = XingyunAutoConnectEvaluator.availableTargets(installedApps: apps, selected: customApp)
+    expect(listWithCustom.count == apps.count + 1 && listWithCustom.last == customApp, "Custom target should be appended to available targets")
+    let listWithCatalog = XingyunAutoConnectEvaluator.availableTargets(installedApps: apps, selected: .fromProfile(clashVerge))
+    expect(listWithCatalog.count == apps.count, "Catalog target must not be duplicated")
+
+    // 3. makeCustomTarget reads bundle metadata or falls back to filename
+    let fakeAppURL = FileManager.default.temporaryDirectory.appendingPathComponent("TestProxy-\(UUID().uuidString).app")
+    let custom = XingyunAutoConnectEvaluator.makeCustomTarget(from: fakeAppURL)
+    expect(custom != nil && custom!.name == fakeAppURL.deletingPathExtension().lastPathComponent && custom!.id.hasPrefix("custom:"), "makeCustomTarget must accept .app URL and derive fallback name")
+    expect(XingyunAutoConnectEvaluator.makeCustomTarget(from: URL(fileURLWithPath: "/tmp/notanapp.txt")) == nil, "makeCustomTarget must reject non-.app paths")
+
+    // 4. Generic auto-launch safety guards
+    let cleanProxy = SystemProxyState(httpEnabled: false, httpsEnabled: false, socksEnabled: false, pacEnabled: false, httpHost: "", httpPort: 0, socksHost: "", socksPort: 0)
+    let protection = ProtectionLayerStatus(pfAnchorInstalled: true, clashVergeRejectCount: 10, flClashRejectCount: 10)
+    let cvTarget = LoginAutoStartTarget.fromProfile(clashVerge)
+    expect(!cvTarget.isXingyun && LoginAutoStartTarget.xingyun.isXingyun, "isXingyun must distinguish Xingyun from other proxies")
+
+    let cleanSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["com.lester.Antify": [333]],
+        processRecords: [],
+        connectedVpnServices: [],
+        utunInterfaces: [],
+        systemProxy: cleanProxy,
+        dnsServers: ["192.168.1.1"],
+        anthropicSockets: [],
+        protection: protection,
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    expect(XingyunAutoConnectEvaluator.shouldTriggerGenericAutoLaunch(target: cvTarget, snapshot: cleanSnap) == .proceed, "Should proceed when only idle Antify is ignored")
+
+    let cvRunningSnap = SnapshotEvaluator.evaluate(input: EvaluationInput(
+        timestamp: Date(),
+        installedApps: apps,
+        runningGuiBundleIds: ["io.github.clash-verge-rev.clash-verge-rev": [200]],
+        processRecords: [ProcessRecord(pid: 201, comm: "verge-mihomo", fullCommand: "verge-mihomo")],
+        connectedVpnServices: [],
+        utunInterfaces: [],
+        systemProxy: cleanProxy,
+        dnsServers: ["192.168.1.1"],
+        anthropicSockets: [],
+        protection: protection,
+        antifyIsIdle: true,
+        ignoreIdleAntify: true
+    ))
+    expect(XingyunAutoConnectEvaluator.shouldTriggerGenericAutoLaunch(target: cvTarget, snapshot: cvRunningSnap) == .alreadyRunning(appName: "Clash Verge"), "Must skip relaunch when target is already running")
+    expect(XingyunAutoConnectEvaluator.shouldTriggerGenericAutoLaunch(target: .xingyun, snapshot: cvRunningSnap) == .skipConflict(otherAppNames: ["Clash Verge"]), "Must skip when a different proxy is active")
+
+    // 5. Persistence & Accessibility gating across manager instances
+    let suiteName = "ProxySwitchTests.AutoStartTarget.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let mgr1 = XingyunAutoStartManager(startObserving: false, userDefaults: defaults, installedApps: apps)
+    mgr1.selectTarget(cvTarget)
+    expect(!mgr1.targetNeedsAccessibility, "Non-Xingyun target must never require Accessibility")
+
+    let mgr2 = XingyunAutoStartManager(startObserving: false, userDefaults: defaults, installedApps: apps)
+    expect(mgr2.selectedTarget == cvTarget, "Selected target must persist across restarts")
+
+    mgr2.selectTarget(customApp)
+    let mgr3 = XingyunAutoStartManager(startObserving: false, userDefaults: defaults, installedApps: apps)
+    expect(mgr3.selectedTarget == customApp, "Custom target must persist across restarts")
+
+    print("PASS: testLoginAutoStartTargetSelectionAndPersistence")
+}
+
 @main
 enum ProxySwitchTestRunner {
     @MainActor
@@ -1078,6 +1164,7 @@ enum ProxySwitchTestRunner {
         testAutoPopupUpdateCardAndThrottle()
         testClashMacNoFalseConflictWithVergeMihomo()
         testClashVergeLiveSplitModeAndGlobalWarning()
+        testLoginAutoStartTargetSelectionAndPersistence()
         print("ALL PROXY SWITCH TESTS PASSED")
     }
 }

@@ -57,9 +57,9 @@
 5. **应用内自动检查更新与 SHA-256 校验一键原地升级**
    - 支持开启/关闭「启动及每 6 小时自动检查更新」，自动对比 GitHub Releases 最新发布的 `version.json`（版本号 + 提交 SHA + UTC 构建时间），有新版本时在顶部菜单栏显示 `↑` 徽标并在控制台弹窗提醒。
    - 点击「立即更新并重启」后自动下载 `ProxySwitch-arm64.dmg`、逐字节校验 SHA-256 与 `codesign` 签名完整性、清除隔离属性并原子替换当前 `.app` 后自动重启。
-6. **星云开机自启 & 安全自动连接**
-   - 一键写入用户级 `LaunchAgent`（`--login-launch`）实现随系统登录后自动拉起星云加速器，在授予 macOS「辅助功能」权限后自动唤醒主窗口并点击主连接按钮直到处于 `Connected` 状态；切回星云时亦可自动补点连接。
-   - 内置多重防误触安全锁：若已检测到活跃 `utun* (172.18.0.1)` + `172.18.0.2`、正在连接（`astral-tun` 运行中）或存在其它代理冲突时自动跳过，绝不会在已连状态下误点成断开。
+6. **自定义代理开机自启（不局限于星云）**
+   - 一键写入用户级 `LaunchAgent`（`--login-launch`），可从下拉菜单选择任意已识别代理软件或通过「选择其他代理软件…」指定任意 `.app` 应用，登录后自动拉起（无需辅助功能权限，已运行或检测到其他代理冲突时自动跳过）。
+   - 仅当选定目标为 **星云加速器** 时额外启用「辅助功能」自动唤醒主窗口并点击主连接按钮直到 `utun* (172.18.0.1)` + `172.18.0.2` 就绪（切回星云时亦自动补点连接）。
 7. **Claude Desktop / Claude Code 实时状态 & 安全一键开关**
    - 桌面控制台与菜单栏弹窗实时显示 **Claude Desktop** 和 **Claude Code (`claude`)** 运行状态、PID 与会话数，支持一键 **开启 / 关闭 / 全部关闭**。
    - 开启保护：仅在「绿灯 · 星云护航中」下直接放行启动；处于其它代理或直连状态点击「开启」时会先弹窗防串 IP 拦截，支持一键切回星云或手动确认。
@@ -77,7 +77,7 @@ proxy-switch/
 │   ├── SystemProbe.swift        # 纯只读系统探测器与 SnapshotEvaluator
 │   ├── SwitchEngine.swift       # 安全互斥切换状态机与 Dry-Run 模拟
 │   ├── UpdateManager.swift      # GitHub Releases version.json 检查与 SHA-256 原地自更新
-│   ├── XingyunAutoStartManager.swift # 星云 LaunchAgent 开机自启与辅助功能安全自动连接
+│   ├── XingyunAutoStartManager.swift # 任意代理 LaunchAgent 开机自启（含星云辅助功能自动连接）
 │   ├── EgoTheme.swift           # 视觉主题与组件样式
 │   ├── MainWindowView.swift     # 桌面控制台界面
 │   ├── MenuBarPopoverView.swift # 顶部菜单栏弹窗界面
